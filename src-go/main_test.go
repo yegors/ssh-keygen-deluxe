@@ -222,6 +222,21 @@ func TestPrivateKeyFileMode(t *testing.T) {
 	}
 }
 
+func TestCleanPipedPassphrase(t *testing.T) {
+	for in, want := range map[string]string{
+		"secret\n":            "secret",
+		"secret\r\n":          "secret",
+		"secret":              "secret",
+		"\ufeffsecret\r\n":    "secret", // Windows PowerShell 5.1 pipe
+		"  spaced  \n":        "  spaced  ",
+		"inner\ufeffmark\r\n": "inner\ufeffmark",
+	} {
+		if got := cleanPipedPassphrase(in); got != want {
+			t.Errorf("cleanPipedPassphrase(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestParseArgs(t *testing.T) {
 	o, err := parseArgs([]string{"--ci", "-f", "-o", "mykey", "-j", "3", "hello"})
 	if err != nil {

@@ -93,12 +93,19 @@ func readPassphrase() ([]byte, error) {
 		if err != nil && line == "" {
 			return nil, fmt.Errorf("reading passphrase from stdin: %w", err)
 		}
-		pass = []byte(strings.TrimRight(line, "\r\n"))
+		pass = []byte(cleanPipedPassphrase(line))
 	}
 	if len(pass) == 0 {
 		return nil, errors.New("passphrase cannot be empty")
 	}
 	return pass, nil
+}
+
+// cleanPipedPassphrase removes the line ending and a leading byte-order mark.
+// Windows PowerShell 5.1 starts piped text with a UTF-8 BOM; keeping it would
+// encrypt the key with a passphrase nobody can type.
+func cleanPipedPassphrase(line string) string {
+	return strings.TrimPrefix(strings.TrimRight(line, "\r\n"), "\ufeff")
 }
 
 func formatCount(n float64) string {

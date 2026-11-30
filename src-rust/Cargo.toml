@@ -14,6 +14,19 @@ clap = "4.5"
 ctrlc = "3.4"
 rpassword = "7.3"
 
+# GPU search. The CUDA driver is loaded at run time, so building needs no CUDA
+# toolkit and the binary still runs (on the CPU) where there is no NVIDIA GPU.
+cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12000"] }
+libloading = { version = "0.9", optional = true }
+chacha20 = { version = "0.9", optional = true }
+
+[features]
+default = ["gpu"]
+gpu = ["dep:cudarc", "dep:libloading", "dep:chacha20"]
+
+[dev-dependencies]
+sha2 = "0.10"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

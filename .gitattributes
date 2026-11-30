@@ -1,0 +1,4 @@
+# The GPU kernel and its generated PTX are checked in with LF endings on every
+# platform; a unit test compares a hash of the source with the PTX header.
+src-rust/gpu/vanity.cu text eol=lf
+src-rust/gpu/vanity.ptx text eol=lf -diff linguist-generated
