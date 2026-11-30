@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/pem"
+	"errors"
+	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"runtime"
 	"strings"
 	"sync"
@@ -13,252 +17,267 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/term"
 )
 
-type Result struct {
-	privateKey ed25519.PrivateKey
-	publicKey  ed25519.PublicKey
-	sshPubKey  string
-	attempts   uint64
+type options struct {
+	target          string
+	caseInsensitive bool
+	output          string
+	force           bool
+	passphrase      bool
+	workers         int
+}
+
+func parseArgs(args []string) (*options, error) {
+	o := &options{}
+	fs := flag.NewFlagSet("ssh-keygen", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: %s [options] <target_sequence>\n\nOptions:\n", os.Args[0])
+		fmt.Fprintln(fs.Output(), "  --ci               case-insensitive search")
+		fmt.Fprintln(fs.Output(), "  -o, --output PATH  private key file (default id_ed25519); public key goes to PATH.pub")
+		fmt.Fprintln(fs.Output(), "  -f, --force        overwrite existing key files")
+		fmt.Fprintln(fs.Output(), "  -p, --passphrase   prompt for a passphrase and encrypt the private key")
+		fmt.Fprintln(fs.Output(), "  -j, --threads N    number of worker threads (default: all CPU threads)")
+	}
+	fs.BoolVar(&o.caseInsensitive, "ci", false, "")
+	fs.StringVar(&o.output, "o", "id_ed25519", "")
+	fs.StringVar(&o.output, "output", "id_ed25519", "")
+	fs.BoolVar(&o.force, "f", false, "")
+	fs.BoolVar(&o.force, "force", false, "")
+	fs.BoolVar(&o.passphrase, "p", false, "")
+	fs.BoolVar(&o.passphrase, "passphrase", false, "")
+	fs.IntVar(&o.workers, "j", runtime.NumCPU(), "")
+	fs.IntVar(&o.workers, "threads", runtime.NumCPU(), "")
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if fs.NArg() != 1 {
+		fs.Usage()
+		return nil, errors.New("expected exactly one target sequence")
+	}
+	o.target = fs.Arg(0)
+	if o.output == "" {
+		return nil, errors.New("output path cannot be empty")
+	}
+	if o.workers < 1 {
+		return nil, errors.New("threads must be at least 1")
+	}
+	return o, nil
+}
+
+// readPassphrase asks for a passphrase without echoing it. When stdin is not
+// a terminal (for example when piped from a script) one line is read from it.
+func readPassphrase() ([]byte, error) {
+	fd := int(os.Stdin.Fd())
+	var pass []byte
+	if term.IsTerminal(fd) {
+		fmt.Fprint(os.Stderr, "Enter passphrase: ")
+		first, err := term.ReadPassword(fd)
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return nil, err
+		}
+		fmt.Fprint(os.Stderr, "Enter same passphrase again: ")
+		second, err := term.ReadPassword(fd)
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(first, second) {
+			return nil, errors.New("passphrases do not match")
+		}
+		pass = first
+	} else {
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil && line == "" {
+			return nil, fmt.Errorf("reading passphrase from stdin: %w", err)
+		}
+		pass = []byte(strings.TrimRight(line, "\r\n"))
+	}
+	if len(pass) == 0 {
+		return nil, errors.New("passphrase cannot be empty")
+	}
+	return pass, nil
+}
+
+func formatCount(n float64) string {
+	switch {
+	case n >= 1e12:
+		return fmt.Sprintf("%.1f trillion", n/1e12)
+	case n >= 1e9:
+		return fmt.Sprintf("%.1f billion", n/1e9)
+	case n >= 1e6:
+		return fmt.Sprintf("%.1f million", n/1e6)
+	default:
+		return fmt.Sprintf("%.0f", n)
+	}
+}
+
+// progress prints the attempt rate until done is closed. On a terminal it
+// redraws one line every second; otherwise it prints a line every 10 seconds
+// so that logs stay readable.
+func progress(total *atomic.Uint64, done <-chan struct{}, wg *sync.WaitGroup) {
+	defer wg.Done()
+	tty := term.IsTerminal(int(os.Stdout.Fd()))
+	interval := time.Second
+	if !tty {
+		interval = 10 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	start := time.Now()
+	last, lastTime := uint64(0), start
+	printed := false
+	for {
+		select {
+		case <-done:
+			if tty && printed {
+				fmt.Println()
+			}
+			return
+		case now := <-ticker.C:
+			current := total.Load()
+			rate := float64(current-last) / now.Sub(lastTime).Seconds()
+			avg := float64(current) / now.Sub(start).Seconds()
+			line := fmt.Sprintf("Attempts: %d | Rate: %.0f/s | Avg: %.0f/s | Elapsed: %s",
+				current, rate, avg, now.Sub(start).Truncate(time.Second))
+			if tty {
+				fmt.Printf("\r%s", line)
+			} else {
+				fmt.Println(line)
+			}
+			printed = true
+			last, lastTime = current, now
+		}
+	}
+}
+
+func marshalKeyPair(priv ed25519.PrivateKey, passphrase []byte) (privPEM, pubLine []byte, fingerprint string, err error) {
+	var block *pem.Block
+	if passphrase != nil {
+		block, err = ssh.MarshalPrivateKeyWithPassphrase(priv, "", passphrase)
+	} else {
+		block, err = ssh.MarshalPrivateKey(priv, "")
+	}
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("marshaling private key: %w", err)
+	}
+	sshPub, err := ssh.NewPublicKey(priv.Public())
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("marshaling public key: %w", err)
+	}
+	// MarshalAuthorizedKey ends the line with a newline.
+	return pem.EncodeToMemory(block), ssh.MarshalAuthorizedKey(sshPub), ssh.FingerprintSHA256(sshPub), nil
+}
+
+func run() error {
+	opts, err := parseArgs(os.Args[1:])
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	m, err := newMatcher(opts.target, opts.caseInsensitive)
+	if err != nil {
+		return err
+	}
+
+	privPath, pubPath := opts.output, opts.output+".pub"
+	if !opts.force {
+		if err := checkNotExists(privPath, pubPath); err != nil {
+			return err
+		}
+	}
+
+	// Ask up front: the search may finish hours later with nobody watching.
+	var passphrase []byte
+	if opts.passphrase {
+		if passphrase, err = readPassphrase(); err != nil {
+			return err
+		}
+	}
+
+	searchType := "case-sensitive"
+	if opts.caseInsensitive {
+		searchType = "case-insensitive"
+	}
+	fmt.Printf("Searching for ed25519 key containing: %s (%s)\n", opts.target, searchType)
+	fmt.Printf("Using %d worker threads; expect about %s attempts on average\n",
+		opts.workers, formatCount(m.expectedAttempts()))
+
+	var (
+		total   atomic.Uint64
+		stop    atomic.Bool
+		workers sync.WaitGroup
+		display sync.WaitGroup
+	)
+	results := make(chan result, opts.workers)
+	done := make(chan struct{})
+	interrupt := make(chan os.Signal, 1)
+	signal.Notify(interrupt, os.Interrupt)
+
+	display.Add(1)
+	go progress(&total, done, &display)
+	for i := 0; i < opts.workers; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			search(m, &total, &stop, results)
+		}()
+	}
+
+	var res result
+	interrupted := false
+	select {
+	case res = <-results:
+	case <-interrupt:
+		interrupted = true
+	}
+	stop.Store(true)
+	workers.Wait()
+	close(done)
+	display.Wait()
+
+	if interrupted {
+		return fmt.Errorf("search interrupted after %d attempts", total.Load())
+	}
+	if res.err != nil {
+		return res.err
+	}
+
+	privPEM, pubLine, fingerprint, err := marshalKeyPair(res.priv, passphrase)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("\nMatch found after %d attempts!\n", total.Load())
+
+	if err := saveKeyPair(privPath, pubPath, privPEM, pubLine, opts.force); err != nil {
+		// Do not throw away the result of a long search because the
+		// destination became unusable while it ran.
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		privPath = fmt.Sprintf("%s.recovered-%d", opts.output, time.Now().Unix())
+		pubPath = privPath + ".pub"
+		if err2 := saveKeyPair(privPath, pubPath, privPEM, pubLine, false); err2 != nil {
+			return fmt.Errorf("could not save the key anywhere: %w", err2)
+		}
+		fmt.Fprintf(os.Stderr, "The key was saved under a different name instead.\n")
+	}
+
+	fmt.Printf("Keys written to %s and %s\n", privPath, pubPath)
+	fmt.Printf("Public key: %s\n", strings.TrimSpace(string(pubLine)))
+	fmt.Printf("Fingerprint: %s\n", fingerprint)
+	if passphrase == nil {
+		fmt.Printf("Note: the private key is not passphrase-protected. Add one with: ssh-keygen -p -f %s\n", privPath)
+	}
+	return nil
 }
 
 func main() {
-	// Ensure Go uses all available CPU cores
-	runtime.GOMAXPROCS(runtime.NumCPU())
-
-	if len(os.Args) < 2 || len(os.Args) > 3 {
-		fmt.Fprintf(os.Stderr, "Usage: %s [--ci] <target_sequence>\n", os.Args[0])
-		fmt.Fprintf(os.Stderr, "  --ci: Enable case-insensitive search\n")
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
-
-	var targetSequence string
-	var caseInsensitive bool
-
-	if len(os.Args) == 3 {
-		if os.Args[1] != "--ci" {
-			fmt.Fprintf(os.Stderr, "Usage: %s [--ci] <target_sequence>\n", os.Args[0])
-			fmt.Fprintf(os.Stderr, "  --ci: Enable case-insensitive search\n")
-			os.Exit(1)
-		}
-		caseInsensitive = true
-		targetSequence = os.Args[2]
-	} else {
-		targetSequence = os.Args[1]
-	}
-
-	if targetSequence == "" {
-		fmt.Fprintf(os.Stderr, "Error: target sequence cannot be empty\n")
-		os.Exit(1)
-	}
-
-	numWorkers := runtime.NumCPU() * 3
-
-	searchType := "case-sensitive"
-	if caseInsensitive {
-		searchType = "case-insensitive"
-	}
-	fmt.Printf("Searching for ed25519 key containing: %s (%s)\n", targetSequence, searchType)
-	fmt.Printf("Using %d cores, %d workers\n", runtime.NumCPU(), numWorkers)
-
-	resultChan := make(chan Result, 1)
-	done := make(chan struct{})
-
-	var totalAttempts uint64
-	var wg sync.WaitGroup
-
-	// Start progress reporter
-	go func() {
-		ticker := time.NewTicker(1 * time.Second)
-		defer ticker.Stop()
-
-		lastAttempts := uint64(0)
-		startTime := time.Now()
-
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				current := atomic.LoadUint64(&totalAttempts)
-				rate := current - lastAttempts
-				elapsed := time.Since(startTime)
-				avgRate := float64(current) / elapsed.Seconds()
-
-				fmt.Printf("\rAttempts: %d | Rate: %d/s | Avg: %.0f/s | Elapsed: %s",
-					current, rate, avgRate, elapsed.Truncate(time.Second))
-				lastAttempts = current
-			}
-		}
-	}()
-
-	// Start workers
-	for i := 0; i < numWorkers; i++ {
-		wg.Add(1)
-		go worker(i, targetSequence, caseInsensitive, &totalAttempts, resultChan, done, &wg)
-	}
-
-	// Wait for result
-	result := <-resultChan
-	close(done)
-	wg.Wait()
-
-	fmt.Printf("\n\nMatch found after %d attempts!\n", result.attempts)
-
-	// Write private key
-	privateKeyPEM, err := ssh.MarshalPrivateKey(result.privateKey, "")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error marshaling private key: %v\n", err)
-		os.Exit(1)
-	}
-
-	privateKeyBytes := pem.EncodeToMemory(privateKeyPEM)
-	err = os.WriteFile("id_ed25519", privateKeyBytes, 0600)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error writing private key: %v\n", err)
-		os.Exit(1)
-	}
-
-	// Write public key
-	err = os.WriteFile("id_ed25519.pub", []byte(result.sshPubKey), 0644)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error writing public key: %v\n", err)
-		os.Exit(1)
-	}
-
-	fmt.Printf("Keys written to id_ed25519 and id_ed25519.pub\n")
-	fmt.Printf("Public key: %s\n", strings.TrimSpace(result.sshPubKey))
-
-	finalAttempts := atomic.LoadUint64(&totalAttempts)
-	fmt.Printf("Total attempts across all workers: %d\n", finalAttempts)
-}
-
-func worker(id int, targetSequence string, caseInsensitive bool, totalAttempts *uint64, resultChan chan Result, done chan struct{}, wg *sync.WaitGroup) {
-	defer wg.Done()
-
-	attempts := uint64(0)
-	batchSize := uint64(1000) // Smaller batches to reduce memory pressure
-
-	var targetBytes []byte
-	if caseInsensitive {
-		targetBytes = []byte(strings.ToLower(targetSequence))
-	} else {
-		targetBytes = []byte(targetSequence)
-	}
-
-	for {
-		// Check for shutdown signal less frequently
-		select {
-		case <-done:
-			return
-		default:
-		}
-
-		// Process a batch without checking done channel for maximum performance
-		for i := uint64(0); i < batchSize; i++ {
-			// Generate ed25519 keypair directly
-			pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
-			if err != nil {
-				continue
-			}
-
-			attempts++
-
-			// Convert to SSH format - this is the expensive operation
-			sshPubKey, err := ssh.NewPublicKey(pubKey)
-			if err != nil {
-				continue
-			}
-
-			// Get bytes directly to avoid string allocation
-			sshPubKeyBytes := ssh.MarshalAuthorizedKey(sshPubKey)
-
-			var match bool
-			if caseInsensitive {
-				match = containsBytesIgnoreCase(sshPubKeyBytes, targetBytes)
-			} else {
-				match = containsBytes(sshPubKeyBytes, targetBytes)
-			}
-
-			if match {
-				// Only convert to string when we have a match
-				sshPubKeyString := string(sshPubKeyBytes)
-
-				select {
-				case resultChan <- Result{
-					privateKey: privKey,
-					publicKey:  pubKey,
-					sshPubKey:  sshPubKeyString,
-					attempts:   atomic.LoadUint64(totalAttempts) + attempts,
-				}:
-					return
-				case <-done:
-					return
-				}
-			}
-		}
-
-		// Update global counter after processing the batch
-		atomic.AddUint64(totalAttempts, batchSize)
-		attempts = 0
-	}
-}
-
-// Fast case-sensitive byte slice contains check
-func containsBytes(haystack, needle []byte) bool {
-	if len(needle) == 0 {
-		return true
-	}
-	if len(needle) > len(haystack) {
-		return false
-	}
-
-	for i := 0; i <= len(haystack)-len(needle); i++ {
-		found := true
-		for j := 0; j < len(needle); j++ {
-			if haystack[i+j] != needle[j] {
-				found = false
-				break
-			}
-		}
-		if found {
-			return true
-		}
-	}
-	return false
-}
-
-// Fast case-insensitive byte slice contains check
-func containsBytesIgnoreCase(haystack, needle []byte) bool {
-	if len(needle) == 0 {
-		return true
-	}
-	if len(needle) > len(haystack) {
-		return false
-	}
-
-	for i := 0; i <= len(haystack)-len(needle); i++ {
-		found := true
-		for j := 0; j < len(needle); j++ {
-			// Convert both bytes to lowercase for comparison
-			haystackChar := toLowerCase(haystack[i+j])
-			needleChar := needle[j] // Already converted to lowercase in worker
-			if haystackChar != needleChar {
-				found = false
-				break
-			}
-		}
-		if found {
-			return true
-		}
-	}
-	return false
-}
-
-// Fast ASCII lowercase conversion
-func toLowerCase(b byte) byte {
-	if b >= 'A' && b <= 'Z' {
-		return b + ('a' - 'A')
-	}
-	return b
 }

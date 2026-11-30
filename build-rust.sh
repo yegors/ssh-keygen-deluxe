@@ -86,6 +86,7 @@ show_usage() {
     echo "Examples:"
     echo "  $0                    # Build for current architecture"
     echo "  $0 linux/arm64       # Build for Linux ARM64"
+    echo "  NATIVE=1 $0          # Tune for this machine's CPU (not portable)"
 }
 
 # Function to build Rust version
@@ -116,6 +117,19 @@ build_rust() {
     
     # Set CARGO_TARGET_DIR to use dist for all compilation artifacts
     export CARGO_TARGET_DIR="../dist/target"
+
+    # NATIVE=1 tunes the binary for this machine's CPU (roughly 10% faster).
+    # The result may crash on older CPUs, so it is opt-in and only applies
+    # when building for the current machine.
+    if [ "${NATIVE:-0}" = "1" ]; then
+        if [ -n "$target_arch" ]; then
+            echo "Error: NATIVE=1 cannot be combined with a target architecture" >&2
+            cd ..
+            return 1
+        fi
+        export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-cpu=native"
+        echo "Building for this machine's CPU only (NATIVE=1)"
+    fi
     
     if [ -n "$target_arch" ]; then
         local rust_target=$(get_rust_target "$target_arch")
@@ -127,7 +141,7 @@ build_rust() {
             fi
             
             # Build with target
-            cargo build --release --target "$rust_target"
+            cargo build --release --locked --target "$rust_target"
             
             # Copy binary with appropriate naming
             local binary_path="../dist/target/$rust_target/release/ssh-keygen"
@@ -144,7 +158,7 @@ build_rust() {
                 return 1
             fi
         else
-            cargo build --release
+            cargo build --release --locked
             
             if [ -f "../dist/target/release/ssh-keygen" ]; then
                 cp "../dist/target/release/ssh-keygen" "../dist/$output_name"
@@ -157,7 +171,7 @@ build_rust() {
             fi
         fi
     else
-        cargo build --release
+        cargo build --release --locked
         
         if [ -f "../dist/target/release/ssh-keygen" ]; then
             cp "../dist/target/release/ssh-keygen" "../dist/$output_name"
