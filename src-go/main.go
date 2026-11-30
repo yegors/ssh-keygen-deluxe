@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"runtime"
@@ -124,7 +125,40 @@ func formatCount(n float64) string {
 // progress prints the attempt rate until done is closed. On a terminal it
 // redraws one line every second; otherwise it prints a line every 10 seconds
 // so that logs stay readable.
-func progress(total *atomic.Uint64, done <-chan struct{}, wg *sync.WaitGroup) {
+// formatDuration gives "45s", "3m53s", "2h05m10s", "5.4 days" or "1.2 years".
+func formatDuration(seconds float64) string {
+	const day, year = 86400.0, 365.25 * 86400.0
+	switch {
+	case math.IsInf(seconds, 0) || math.IsNaN(seconds):
+		return "forever"
+	case seconds < 60:
+		return fmt.Sprintf("%ds", int64(math.Round(math.Max(seconds, 0))))
+	case seconds < 3600:
+		s := int64(math.Round(seconds))
+		return fmt.Sprintf("%dm%02ds", s/60, s%60)
+	case seconds < day:
+		s := int64(math.Round(seconds))
+		return fmt.Sprintf("%dh%02dm%02ds", s/3600, s%3600/60, s%60)
+	case seconds < year:
+		return fmt.Sprintf("%.1f days", seconds/day)
+	case seconds < 1e6*year:
+		return fmt.Sprintf("%.1f years", seconds/year)
+	default:
+		return fmt.Sprintf("%.1e years", seconds/year)
+	}
+}
+
+// progressLine formats one progress update. The search is memoryless, so
+// instead of a countdown it gives the average total time at the current speed
+// and the chance that a match would have turned up by now.
+func progressLine(attempts uint64, rate, avg float64, elapsed time.Duration, expected float64) string {
+	chance := 100 * (1 - math.Exp(-float64(attempts)/expected))
+	return fmt.Sprintf("Attempts: %d | Rate: %.1fM/s | Avg: %.1fM/s | Elapsed: %s | ETA: ~%s avg (%.0f%% chance by now)",
+		attempts, rate/1e6, avg/1e6, formatDuration(math.Floor(elapsed.Seconds())),
+		formatDuration(expected/avg), chance)
+}
+
+func progress(total *atomic.Uint64, done <-chan struct{}, wg *sync.WaitGroup, expected float64) {
 	defer wg.Done()
 	tty := term.IsTerminal(int(os.Stdout.Fd()))
 	interval := time.Second
@@ -148,10 +182,10 @@ func progress(total *atomic.Uint64, done <-chan struct{}, wg *sync.WaitGroup) {
 			current := total.Load()
 			rate := float64(current-last) / now.Sub(lastTime).Seconds()
 			avg := float64(current) / now.Sub(start).Seconds()
-			line := fmt.Sprintf("Attempts: %d | Rate: %.0f/s | Avg: %.0f/s | Elapsed: %s",
-				current, rate, avg, now.Sub(start).Truncate(time.Second))
+			line := progressLine(current, rate, avg, now.Sub(start), expected)
 			if tty {
-				fmt.Printf("\r%s", line)
+				// Clear to the end of the line in case the previous one was longer.
+				fmt.Printf("\r%s\x1b[K", line)
 			} else {
 				fmt.Println(line)
 			}
@@ -227,7 +261,7 @@ func run() error {
 	signal.Notify(interrupt, os.Interrupt)
 
 	display.Add(1)
-	go progress(&total, done, &display)
+	go progress(&total, done, &display, m.expectedAttempts())
 	for i := 0; i < opts.workers; i++ {
 		workers.Add(1)
 		go func() {

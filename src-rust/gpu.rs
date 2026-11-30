@@ -51,7 +51,75 @@ fn driver_library_present() -> bool {
         .any(|candidate| unsafe { libloading::Library::new(candidate) }.is_ok())
 }
 
+/// Loads the NVIDIA driver and returns how many CUDA GPUs it reports.
+pub fn device_count() -> Result<usize, String> {
+    if !driver_library_present() {
+        return Err("no NVIDIA driver found".into());
+    }
+    cudarc::driver::result::init().map_err(|e| match e.0 {
+        cudarc::driver::sys::CUresult::CUDA_ERROR_NO_DEVICE => "no NVIDIA GPU found".to_string(),
+        _ => format!("initialising CUDA: {e}"),
+    })?;
+    let mut version = 0;
+    // SAFETY: cuDriverGetVersion writes one int through a valid pointer.
+    unsafe { cudarc::driver::sys::cuDriverGetVersion(&mut version) }
+        .result()
+        .map_err(gpu_err("reading the driver version"))?;
+    if version < MIN_DRIVER_VERSION {
+        return Err(format!(
+            "NVIDIA driver supports CUDA {}.{}, but 12.0 or newer is needed",
+            version / 1000,
+            version % 1000 / 10
+        ));
+    }
+    match CudaContext::device_count().map_err(gpu_err("counting GPUs"))? {
+        n if n < 1 => Err("no NVIDIA GPU found".into()),
+        n => Ok(n as usize),
+    }
+}
+
+/// Opens the selected GPUs, or all of them when `selection` is `None`, in
+/// parallel; each runs its own self-test. A GPU the user named must work.
+/// When using all GPUs, one that fails is skipped and reported in the second
+/// return value, as long as at least one works.
+pub fn open_gpus(selection: Option<&[usize]>) -> Result<(Vec<Gpu>, Vec<String>), String> {
+    let ordinals: Vec<usize> = match selection {
+        Some(list) => list.to_vec(),
+        None => (0..device_count()?).collect(),
+    };
+    let opened: Vec<(usize, Result<Gpu, String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ordinals
+            .iter()
+            .map(|&ordinal| (ordinal, scope.spawn(move || Gpu::open(ordinal))))
+            .collect();
+        handles
+            .into_iter()
+            .map(|(ordinal, handle)| {
+                let result = handle
+                    .join()
+                    .unwrap_or_else(|_| Err("setup thread panicked".into()));
+                (ordinal, result)
+            })
+            .collect()
+    });
+
+    let mut gpus = Vec::new();
+    let mut skipped = Vec::new();
+    for (ordinal, result) in opened {
+        match result {
+            Ok(gpu) => gpus.push(gpu),
+            Err(e) if selection.is_some() => return Err(format!("GPU {ordinal}: {e}")),
+            Err(e) => skipped.push(format!("GPU {ordinal}: {e}")),
+        }
+    }
+    if gpus.is_empty() {
+        return Err(skipped.join("; "));
+    }
+    Ok((gpus, skipped))
+}
+
 pub struct Gpu {
+    ordinal: usize,
     name: String,
     stream: Arc<CudaStream>,
     table: CudaSlice<u64>,
@@ -63,34 +131,15 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// Opens the first GPU, builds the precomputed table and runs a self-test.
-    pub fn open() -> Result<Self, String> {
-        if !driver_library_present() {
-            return Err("no NVIDIA driver found".into());
-        }
-        cudarc::driver::result::init().map_err(|e| match e.0 {
-            cudarc::driver::sys::CUresult::CUDA_ERROR_NO_DEVICE => {
-                "no NVIDIA GPU found".to_string()
-            }
-            _ => format!("initialising CUDA: {e}"),
-        })?;
-        let mut version = 0;
-        // SAFETY: cuDriverGetVersion writes one int through a valid pointer.
-        unsafe { cudarc::driver::sys::cuDriverGetVersion(&mut version) }
-            .result()
-            .map_err(gpu_err("reading the driver version"))?;
-        if version < MIN_DRIVER_VERSION {
+    /// Opens GPU `ordinal`, builds the precomputed table and runs a self-test.
+    pub fn open(ordinal: usize) -> Result<Self, String> {
+        let count = device_count()?;
+        if ordinal >= count {
             return Err(format!(
-                "NVIDIA driver supports CUDA {}.{}, but 12.0 or newer is needed",
-                version / 1000,
-                version % 1000 / 10
+                "there is no GPU {ordinal}; the driver reports {count} (numbered from 0)"
             ));
         }
-        if CudaContext::device_count().map_err(gpu_err("counting GPUs"))? < 1 {
-            return Err("no CUDA-capable GPU found".into());
-        }
-
-        let ctx = CudaContext::new(0).map_err(gpu_err("opening the GPU"))?;
+        let ctx = CudaContext::new(ordinal).map_err(gpu_err("opening the GPU"))?;
         let name = ctx.name().map_err(gpu_err("reading the GPU name"))?;
         let sms = ctx
             .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
@@ -106,6 +155,7 @@ impl Gpu {
         };
 
         let mut gpu = Self {
+            ordinal,
             name,
             table: stream
                 .alloc_zeros::<u64>(TABLE_WORDS)
@@ -140,6 +190,10 @@ impl Gpu {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn ordinal(&self) -> usize {
+        self.ordinal
     }
 
     pub fn keys_per_launch(&self) -> u64 {
@@ -281,7 +335,12 @@ impl Gpu {
         let signing = SigningKey::from_bytes(&seed);
 
         let mut reported = [0u8; 32];
-        for (chunk, word) in reported.chunks_exact_mut(4).zip(&found[3..11]) {
+        for (chunk, word) in reported
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&found[3..11])
+        {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
         let public = signing.verifying_key().to_bytes();
@@ -332,10 +391,7 @@ impl Gpu {
             .stream
             .clone_dtoh(&pubs_dev)
             .map_err(gpu_err("deriving keys on the GPU"))?;
-        Ok(pubs
-            .chunks_exact(32)
-            .map(|c| c.try_into().expect("32 bytes"))
-            .collect())
+        Ok(pubs.as_chunks::<32>().0.to_vec())
     }
 
     /// Raw ChaCha20 blocks computed on the GPU, as 16 words per block.
@@ -403,9 +459,7 @@ impl Gpu {
         let pubs = self.stream.clone_dtoh(&pubs).map_err(err())?;
         let hits = self.stream.clone_dtoh(&hits).map_err(err())?;
         Ok((
-            pubs.chunks_exact(32)
-                .map(|c| c.try_into().expect("32 bytes"))
-                .collect(),
+            pubs.as_chunks::<32>().0.to_vec(),
             hits.into_iter().map(|h| h != 0).collect(),
         ))
     }
@@ -422,11 +476,11 @@ fn launch_nonce(launch_index: u64) -> [u8; 12] {
 /// Kernel parameter block; the layout is documented in vanity.cu.
 fn param_words(key: &[u8; 32], nonce: &[u8; 12], matcher: Option<&Matcher>) -> [u32; PARAM_WORDS] {
     let mut words = [0u32; PARAM_WORDS];
-    for (word, chunk) in words[..8].iter_mut().zip(key.chunks_exact(4)) {
-        *word = u32::from_le_bytes(chunk.try_into().expect("4 bytes"));
+    for (word, chunk) in words[..8].iter_mut().zip(key.as_chunks::<4>().0) {
+        *word = u32::from_le_bytes(*chunk);
     }
-    for (word, chunk) in words[8..11].iter_mut().zip(nonce.chunks_exact(4)) {
-        *word = u32::from_le_bytes(chunk.try_into().expect("4 bytes"));
+    for (word, chunk) in words[8..11].iter_mut().zip(nonce.as_chunks::<4>().0) {
+        *word = u32::from_le_bytes(*chunk);
     }
     if let Some(matcher) = matcher {
         let needle = matcher.needle();
@@ -434,8 +488,8 @@ fn param_words(key: &[u8; 32], nonce: &[u8; 12], matcher: Option<&Matcher>) -> [
         words[12] = matcher.case_insensitive() as u32;
         let mut bytes = [0u8; 44];
         bytes[..needle.len()].copy_from_slice(needle);
-        for (word, chunk) in words[13..].iter_mut().zip(bytes.chunks_exact(4)) {
-            *word = u32::from_le_bytes(chunk.try_into().expect("4 bytes"));
+        for (word, chunk) in words[13..].iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*chunk);
         }
     }
     words
@@ -452,8 +506,10 @@ fn chacha_keystream(key: &[u8; 32], nonce: &[u8; 12], first: u32, count: u32) ->
 
 fn chacha_reference(key: &[u8; 32], nonce: &[u8; 12], first: u32, count: u32) -> Vec<u32> {
     chacha_keystream(key, nonce, first, count)
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().expect("4 bytes")))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect()
 }
 
@@ -480,7 +536,7 @@ mod tests {
     /// REQUIRE_GPU=1 is set, which turns a missing GPU into a failure.
     fn gpu() -> Option<&'static Gpu> {
         static GPU: OnceLock<Result<Gpu, String>> = OnceLock::new();
-        match GPU.get_or_init(Gpu::open) {
+        match GPU.get_or_init(|| Gpu::open(0)) {
             Ok(gpu) => Some(gpu),
             Err(e) if std::env::var_os("REQUIRE_GPU").is_some() => {
                 panic!("REQUIRE_GPU is set but: {e}")
@@ -731,8 +787,10 @@ mod tests {
         let mut found = vec![1, (index / 2) as u32, (index % 2) as u32];
         found.extend(
             public
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap())),
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c)),
         );
 
         assert!(Gpu::verify(&matcher, &key, &nonce, &found).is_ok());
@@ -775,7 +833,7 @@ mod tuning {
     #[test]
     #[ignore]
     fn grid_sizes() {
-        let mut gpu = Gpu::open().expect("GPU");
+        let mut gpu = Gpu::open(0).expect("GPU");
         let matcher = Matcher::new(&"z".repeat(40), false).unwrap();
         let base = gpu.grid / BLOCKS_PER_SM;
         for per_sm in [2, 4, 8, 16, 32] {

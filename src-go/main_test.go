@@ -5,12 +5,14 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -234,6 +236,28 @@ func TestCleanPipedPassphrase(t *testing.T) {
 		if got := cleanPipedPassphrase(in); got != want {
 			t.Errorf("cleanPipedPassphrase(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestFormatDuration(t *testing.T) {
+	for _, c := range []struct {
+		seconds float64
+		want    string
+	}{
+		{0, "0s"}, {45, "45s"}, {233, "3m53s"}, {7510, "2h05m10s"},
+		{466560, "5.4 days"}, {37869120, "1.2 years"}, {math.Inf(1), "forever"},
+	} {
+		if got := formatDuration(c.seconds); got != c.want {
+			t.Errorf("formatDuration(%v) = %q, want %q", c.seconds, got, c.want)
+		}
+	}
+}
+
+func TestProgressLine(t *testing.T) {
+	got := progressLine(60674539520, 260218423, 259811816, 233*time.Second, 1.189e11)
+	want := "Attempts: 60674539520 | Rate: 260.2M/s | Avg: 259.8M/s | Elapsed: 3m53s | ETA: ~7m38s avg (40% chance by now)"
+	if got != want {
+		t.Errorf("progressLine:\n got %s\nwant %s", got, want)
 	}
 }
 

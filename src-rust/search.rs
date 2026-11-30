@@ -126,8 +126,7 @@ pub fn search(
             .try_fill_bytes(&mut seeds[..])
             .map_err(|e| format!("reading system randomness: {e}"))?;
 
-        for (i, seed) in seeds.chunks_exact(SEED_LEN).enumerate() {
-            let seed: &[u8; SEED_LEN] = seed.try_into().expect("chunk is SEED_LEN bytes");
+        for (i, seed) in seeds.as_chunks::<SEED_LEN>().0.iter().enumerate() {
             let key = SigningKey::from_bytes(seed);
             if matcher.matches(key.verifying_key().as_bytes()) {
                 total.fetch_add(i as u64 + 1, Ordering::Relaxed);
