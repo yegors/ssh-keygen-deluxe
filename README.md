@@ -1,19 +1,22 @@
 # SSH Key Generator
 
-A high-performance SSH Ed25519 key generator that searches for keys containing specific sequences in their public key representation. Available in both **Rust** and **Go** implementations.
-
-## Performance Comparison
-
-| Implementation | Performance | Improvement |
-|---------------|-------------|-------------|
-| **🦀 Rust** | **1,100,000+/s** | **177% faster** |
-| 🐹 Go | ~396,000/s | Baseline |
-
-The Rust implementation delivers **2.77x performance** over the Go version.
+A high-performance SSH Ed25519 key generator that searches for keys containing a specific sequence in their public key. Available in both **Rust** and **Go** implementations with the same command-line interface.
 
 ## What It Does
 
-This tool generates Ed25519 SSH key pairs and searches for public keys containing a target sequence. Both implementations use parallel processing to maximize CPU utilization.
+The tool generates Ed25519 key pairs until it finds one whose public key text contains your target sequence, then writes the pair in OpenSSH format. Both implementations use every CPU thread.
+
+## Performance
+
+Measured on a Ryzen 9 9950X3D (16 cores, 32 threads), Windows 11:
+
+| Implementation | Keys per second |
+|---|---|
+| 🐹 Go | ~1,900,000 |
+| 🦀 Rust (`NATIVE=1` build) | ~2,000,000 |
+| 🦀 Rust (portable build) | ~1,800,000 |
+
+Almost all of the time goes into one elliptic-curve multiplication per candidate, which OpenSSH's key format makes unavoidable (the private key is stored as a seed, so candidates cannot be stepped incrementally). The Go version shares one field inversion across each batch of 256 candidates; the Rust version derives each key with stock `ed25519-dalek`.
 
 ## Requirements
 
@@ -26,7 +29,7 @@ source ~/.cargo/env
 
 ### Go Implementation
 ```bash
-# Install Go 1.16 or later
+# Install Go 1.24 or later
 # Visit: https://golang.org/dl/
 ```
 
@@ -34,11 +37,11 @@ source ~/.cargo/env
 
 ### Quick Build
 ```bash
-# Rust (recommended for performance)
 ./build-rust.sh
-
-# Go (stable and fast)
 ./build-go.sh
+
+# Rust, tuned for this machine's CPU (about 10% faster, not portable)
+NATIVE=1 ./build-rust.sh
 ```
 
 ### Cross-Platform Building
@@ -51,9 +54,13 @@ source ~/.cargo/env
 # linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64
 ```
 
-## Usage
+### Tests
+```bash
+cd src-go && go test ./...
+cd src-rust && cargo test --release
+```
 
-Both implementations have identical command-line interfaces:
+## Usage
 
 ```bash
 # Basic usage (case-sensitive)
@@ -62,57 +69,46 @@ Both implementations have identical command-line interfaces:
 
 # Case-insensitive search
 ./dist/ssh-keygen-rust --ci hello
-./dist/ssh-keygen-go --ci hello
+
+# Encrypt the private key with a passphrase, write to a chosen path
+./dist/ssh-keygen-go -p -o ~/.ssh/id_vanity hello
 ```
+
+| Option | Meaning |
+|---|---|
+| `--ci` | Case-insensitive search |
+| `-o`, `--output PATH` | Private key file (default `id_ed25519`); the public key goes to `PATH.pub` |
+| `-f`, `--force` | Overwrite existing key files |
+| `-p`, `--passphrase` | Prompt for a passphrase (no echo) and encrypt the private key |
+| `-j`, `--threads N` | Number of worker threads (default: all CPU threads) |
+
+The target may only contain base64 characters (`A-Z a-z 0-9 + /`) and is matched against the 43 characters of the public key that actually depend on the key. The fixed `AAAAC3NzaC1lZDI1NTE5AAAAI` header never counts as a match.
 
 ## Output
 
-The program displays real-time progress and results:
-
 ```
-Searching for ed25519 key containing: hello (case-sensitive)
-Using 28 cores, 84 workers
-Attempts: 1230733000 | Rate: 1100000/s | Avg: 1101044/s | Elapsed: 18m32s
+Searching for ed25519 key containing: Yeg (case-sensitive)
+Using 32 worker threads; expect about 6394 attempts on average
 
-Match found after 1230733000 attempts!
+Match found after 16604 attempts!
 Keys written to id_ed25519 and id_ed25519.pub
-Public key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHelloXxXxXxXxXxXxXxXx...
-Total attempts across all workers: 1230733000
+Public key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBj+K9CijOy1PGjumO5hrdYegjSmbD6F1xKDIt6h4M5d
+Fingerprint: SHA256:CGZoeiiig1PqfHI3fXIcCMT5N7rdc/Wx1lN1qVv3YCQ
+Note: the private key is not passphrase-protected. Add one with: ssh-keygen -p -f id_ed25519
 ```
 
-## Generated Files
+Longer searches show a live `Attempts | Rate | Avg | Elapsed` line. When output is not a terminal (a log file or CI job), progress is printed as one line every 10 seconds instead of a redrawn line.
 
-When a match is found, two files are created:
-- **`id_ed25519`** - Private key (600 permissions)
-- **`id_ed25519.pub`** - Public key (644 permissions)
+## Security
 
-## Performance Benchmarks
-
-**Test Environment**: 28-core system, 84 workers
-- **Rust**: 1,101,044 iterations/second average
-- **Go**: 396,673 iterations/second average
-- **Performance Ratio**: 2.77x (177% improvement)
-
-## System Requirements
-
-**Minimum:**
-- Multi-core processor (2+ cores)
-- 512MB available memory
-- Linux, macOS, or Windows
-
-**Optimal:**
-- 8+ cores for maximum throughput
-- 2GB+ RAM for large-scale key generation
-- SSD for faster binary loading
+- **Randomness:** every candidate key gets its own 256-bit seed from the operating system's CSPRNG. Selecting keys by their public text does not weaken them.
+- **No silent overwrite:** the tool refuses to start if the output files exist, unless `-f` is given.
+- **File permissions:** the private key is created readable by the current user only, atomically at creation. On Linux and macOS that is mode 600; on Windows it is an access list limited to the current user, SYSTEM and Administrators, with inheritance from the folder turned off.
+- **Passphrase:** with `-p` the private key is encrypted the way `ssh-keygen` does it (bcrypt KDF, AES-256-CTR). Without it the key is stored unencrypted and the tool says so. When stdin is not a terminal, the passphrase is read as one line from stdin.
+- **A vanity pattern is not authentication.** Anyone can generate another key with the same pattern at the same cost, so always verify the full fingerprint.
 
 ## Notes
 
-- Longer target sequences take exponentially more time to find
-- Case-insensitive searches may be slightly slower
-- Uses cryptographically secure random number generation
-- Generated keys are fully compatible with standard SSH implementations
-- Performance scales linearly with CPU cores
-
-## Recommendation
-
-Use the **Rust implementation** for maximum performance, especially for longer target sequences. Use the **Go implementation** for simpler deployment or when Go toolchain integration is preferred.
+- Each extra character makes the search about 64 times longer (about 32 times for a letter with `--ci`). The tool prints the expected number of attempts before it starts.
+- Generated keys are standard OpenSSH Ed25519 keys.
+- If the destination becomes unwritable during a long search, the key is saved beside it as `<output>.recovered-<timestamp>` instead of being lost.

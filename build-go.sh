@@ -65,7 +65,7 @@ build_go() {
     mkdir -p dist
     
     if ! check_command go; then
-        echo "Error: Go is not installed. Please install Go 1.16 or later." >&2
+        echo "Error: Go is not installed. Please install Go 1.24 or later." >&2
         return 1
     fi
     
@@ -86,15 +86,18 @@ build_go() {
         if [ "$target_os" = "windows" ]; then
             output_name="${output_name}.exe"
         fi
+    elif [ "$(go env GOOS)" = "windows" ]; then
+        # Building on Windows for Windows: the binary needs its extension
+        output_name="${output_name}.exe"
     fi
     
-    # Build with optimization flags
-    go build -ldflags="-s -w" -o "../dist/$output_name" main.go
+    # Build the whole package (it spans several files, some OS-specific)
+    go build -trimpath -ldflags="-s -w" -o "../dist/$output_name" .
     
     cd ..
     
     # Make executable (Unix-like systems)
-    if [[ "$OSTYPE" != "msys" && "$OSTYPE" != "win32" ]]; then
+    if [[ "$OSTYPE" != "msys" && "$OSTYPE" != "win32" && "$output_name" != *.exe ]]; then
         chmod +x "dist/$output_name"
     fi
     
