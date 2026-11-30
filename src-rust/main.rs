@@ -1,3 +1,5 @@
+#[cfg(feature = "gpu")]
+mod gpu;
 mod keyfile;
 mod search;
 
@@ -23,6 +25,7 @@ struct Options {
     force: bool,
     passphrase: bool,
     threads: usize,
+    device: String,
 }
 
 fn parse_args() -> Options {
@@ -63,8 +66,17 @@ fn parse_args() -> Options {
                 .short('j')
                 .long("threads")
                 .value_name("N")
-                .help("Number of worker threads [default: all CPU threads]")
+                .help("Number of worker threads for the CPU search [default: all CPU threads]")
                 .value_parser(clap::value_parser!(usize)),
+        )
+        .arg(
+            Arg::new("device")
+                .short('d')
+                .long("device")
+                .value_name("DEVICE")
+                .help("Where to search: auto uses an NVIDIA GPU if one works, else the CPU")
+                .value_parser(["auto", "cpu", "gpu"])
+                .default_value("auto"),
         )
         .arg(
             Arg::new("target")
@@ -84,7 +96,70 @@ fn parse_args() -> Options {
             .get_one::<usize>("threads")
             .copied()
             .unwrap_or(default_threads),
+        device: matches.get_one::<String>("device").unwrap().clone(),
     }
+}
+
+enum Engine {
+    Cpu(usize),
+    #[cfg(feature = "gpu")]
+    Gpu(gpu::Gpu),
+}
+
+fn select_engine(device: &str, threads: usize) -> Result<Engine, String> {
+    match device {
+        "cpu" => Ok(Engine::Cpu(threads)),
+        #[cfg(feature = "gpu")]
+        "gpu" => gpu::Gpu::open().map(Engine::Gpu),
+        #[cfg(not(feature = "gpu"))]
+        "gpu" => {
+            Err("this build has no GPU support (it was built without the \"gpu\" feature)".into())
+        }
+        _ => {
+            #[cfg(feature = "gpu")]
+            match gpu::Gpu::open() {
+                Ok(gpu) => return Ok(Engine::Gpu(gpu)),
+                Err(e) => eprintln!("GPU not used: {e}. Searching on the CPU."),
+            }
+            Ok(Engine::Cpu(threads))
+        }
+    }
+}
+
+/// Runs the CPU search on `threads` threads until one finds a key.
+fn search_cpu(
+    matcher: &Matcher,
+    threads: usize,
+    total: &AtomicU64,
+    stop: &AtomicBool,
+) -> Result<Option<SigningKey>, String> {
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| scope.spawn(|| search::search(matcher, total, stop)))
+            .collect();
+
+        let mut found: Option<SigningKey> = None;
+        let mut failure: Option<String> = None;
+        for worker in workers {
+            match worker.join() {
+                Ok(Ok(Some(key))) => {
+                    found.get_or_insert(key);
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => failure = Some(e),
+                Err(_) => failure = Some("a worker thread panicked".into()),
+            }
+            // A failed worker must not leave the others running forever.
+            if failure.is_some() {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+        match (found, failure) {
+            (Some(key), _) => Ok(Some(key)),
+            (None, Some(e)) => Err(e),
+            (None, None) => Ok(None),
+        }
+    })
 }
 
 /// Asks for a passphrase without echoing it. When stdin is not a terminal
@@ -100,7 +175,7 @@ fn read_passphrase() -> Result<Zeroizing<String>, Box<dyn Error>> {
     } else {
         let mut line = Zeroizing::new(String::new());
         io::stdin().lock().read_line(&mut line)?;
-        Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_owned())
+        Zeroizing::new(clean_piped_passphrase(&line).to_owned())
     };
     if passphrase.is_empty() {
         return Err("passphrase cannot be empty".into());
@@ -108,8 +183,18 @@ fn read_passphrase() -> Result<Zeroizing<String>, Box<dyn Error>> {
     Ok(passphrase)
 }
 
+/// Removes the line ending and a leading byte-order mark. Windows PowerShell
+/// 5.1 starts piped text with a UTF-8 BOM; keeping it would encrypt the key
+/// with a passphrase nobody can type.
+fn clean_piped_passphrase(line: &str) -> &str {
+    let line = line.trim_end_matches(['\r', '\n']);
+    line.strip_prefix('\u{feff}').unwrap_or(line)
+}
+
 fn format_count(n: f64) -> String {
-    if n >= 1e12 {
+    if n >= 1e15 {
+        format!("{n:.1e}")
+    } else if n >= 1e12 {
         format!("{:.1} trillion", n / 1e12)
     } else if n >= 1e9 {
         format!("{:.1} billion", n / 1e9)
@@ -234,9 +319,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             "case-sensitive"
         }
     );
+    let engine = select_engine(&options.device, options.threads)?;
+    let device = match &engine {
+        Engine::Cpu(threads) => format!("{threads} CPU threads"),
+        #[cfg(feature = "gpu")]
+        Engine::Gpu(gpu) => format!("GPU {}", gpu.name()),
+    };
     println!(
-        "Using {} worker threads; expect about {} attempts on average",
-        options.threads,
+        "Using {device}; expect about {} attempts on average",
         format_count(matcher.expected_attempts())
     );
 
@@ -251,33 +341,14 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let outcome = thread::scope(|scope| {
         let progress = scope.spawn(|| display_progress(&total, stop));
-        let workers: Vec<_> = (0..options.threads)
-            .map(|_| scope.spawn(|| search::search(&matcher, &total, stop)))
-            .collect();
-
-        let mut found: Option<SigningKey> = None;
-        let mut failure: Option<String> = None;
-        for worker in workers {
-            match worker.join() {
-                Ok(Ok(Some(key))) => {
-                    found.get_or_insert(key);
-                }
-                Ok(Ok(None)) => {}
-                Ok(Err(e)) => failure = Some(e),
-                Err(_) => failure = Some("a worker thread panicked".into()),
-            }
-            // A failed worker must not leave the others running forever.
-            if failure.is_some() {
-                stop.store(true, Ordering::Relaxed);
-            }
-        }
+        let outcome = match &engine {
+            Engine::Cpu(threads) => search_cpu(&matcher, *threads, &total, stop),
+            #[cfg(feature = "gpu")]
+            Engine::Gpu(gpu) => gpu.search(&matcher, &total, stop),
+        };
         stop.store(true, Ordering::Relaxed);
         let _ = progress.join();
-        match (found, failure) {
-            (Some(key), _) => Ok(Some(key)),
-            (None, Some(e)) => Err(e),
-            (None, None) => Ok(None),
-        }
+        outcome
     })?;
 
     let attempts = total.load(Ordering::Relaxed);
@@ -382,6 +453,20 @@ mod tests {
             decrypted.key_data().ed25519().unwrap().private.to_bytes(),
             key.to_bytes()
         );
+    }
+
+    #[test]
+    fn piped_passphrase_is_cleaned() {
+        for (input, want) in [
+            ("secret\n", "secret"),
+            ("secret\r\n", "secret"),
+            ("secret", "secret"),
+            ("\u{feff}secret\r\n", "secret"), // Windows PowerShell 5.1 pipe
+            ("  spaced  \n", "  spaced  "),
+            ("inner\u{feff}mark\r\n", "inner\u{feff}mark"),
+        ] {
+            assert_eq!(clean_piped_passphrase(input), want, "{input:?}");
+        }
     }
 
     #[test]

@@ -56,6 +56,17 @@ impl Matcher {
         })
     }
 
+    /// The target bytes, lowercased for a case-insensitive search.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub fn needle(&self) -> &[u8] {
+        &self.needle
+    }
+
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub fn case_insensitive(&self) -> bool {
+        self.fold
+    }
+
     /// Reports whether the public key's base64 text contains the target.
     /// Does not allocate.
     #[inline]
