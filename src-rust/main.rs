@@ -45,6 +45,15 @@ fn parse_gpu_list(value: &str) -> Result<Vec<usize>, String> {
     Ok(list)
 }
 
+#[cfg(not(target_os = "macos"))]
+const DEVICE_HELP: &str = "Where to search: auto uses an NVIDIA GPU if one works, else the CPU";
+#[cfg(target_os = "macos")]
+const DEVICE_HELP: &str = "Where to search: auto uses the GPU (Metal) if it works, else the CPU";
+#[cfg(not(target_os = "macos"))]
+const GPUS_HELP: &str = "GPUs to use, as numbers from nvidia-smi, e.g. 0,2 [default: all]";
+#[cfg(target_os = "macos")]
+const GPUS_HELP: &str = "GPUs to use, numbered from 0 in the order Metal lists them [default: all]";
+
 fn parse_args() -> Options {
     let default_threads = thread::available_parallelism().map_or(1, |n| n.get());
     let matches = Command::new("ssh-keygen")
@@ -91,7 +100,7 @@ fn parse_args() -> Options {
                 .short('d')
                 .long("device")
                 .value_name("DEVICE")
-                .help("Where to search: auto uses an NVIDIA GPU if one works, else the CPU")
+                .help(DEVICE_HELP)
                 .value_parser(["auto", "cpu", "gpu"])
                 .default_value("auto"),
         )
@@ -99,7 +108,7 @@ fn parse_args() -> Options {
             Arg::new("gpus")
                 .long("gpus")
                 .value_name("LIST")
-                .help("GPUs to use, as numbers from nvidia-smi, e.g. 0,2 [default: all]")
+                .help(GPUS_HELP)
                 .value_parser(parse_gpu_list),
         )
         .arg(
@@ -508,7 +517,7 @@ fn main() {
     // CUDA numbers GPUs fastest-first by default; use PCI order instead so
     // that --gpus matches the numbers nvidia-smi shows. Set here, before any
     // thread exists, and only if the user has not chosen an order.
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", not(target_os = "macos")))]
     if std::env::var_os("CUDA_DEVICE_ORDER").is_none() {
         std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
     }
@@ -642,12 +651,10 @@ mod tests {
     #[cfg(feature = "gpu")]
     #[test]
     fn several_gpus_search_together() {
-        let Ok((mut gpus, _)) = gpu::open_gpus(Some(&[0])) else {
-            if std::env::var_os("REQUIRE_GPU").is_some() {
-                panic!("REQUIRE_GPU is set but no GPU opened");
-            }
+        if !gpu::tests::gpu_present() {
             return;
-        };
+        }
+        let (mut gpus, _) = gpu::open_gpus(Some(&[0])).expect("GPU 0 exists but does not work");
         gpus.push(gpu::Gpu::open(0).unwrap());
         let matcher = Matcher::new("Yeg", false).unwrap();
         let total = AtomicU64::new(0);

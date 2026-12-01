@@ -14,15 +14,25 @@ clap = "4.5"
 ctrlc = "3.4"
 rpassword = "7.3"
 
-# GPU search. The CUDA driver is loaded at run time, so building needs no CUDA
-# toolkit and the binary still runs (on the CPU) where there is no NVIDIA GPU.
+chacha20 = { version = "0.9", optional = true }
+
+# GPU search on Linux and Windows: NVIDIA GPUs through CUDA. The CUDA driver is
+# loaded at run time, so building needs no CUDA toolkit and the binary still
+# runs (on the CPU) where there is no NVIDIA GPU.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12000"] }
 libloading = { version = "0.9", optional = true }
-chacha20 = { version = "0.9", optional = true }
+
+# GPU search on macOS: Metal. macOS compiles the shader at run time, so
+# building needs no Xcode.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSArray", "NSError", "NSString"] }
+objc2-metal = { version = "0.3", optional = true, default-features = false, features = ["std", "MTLAllocation", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLDevice", "MTLLibrary", "MTLResource", "MTLTypes"] }
 
 [features]
 default = ["gpu"]
-gpu = ["dep:cudarc", "dep:libloading", "dep:chacha20"]
+gpu = ["dep:chacha20", "dep:cudarc", "dep:libloading", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
 
 [dev-dependencies]
 sha2 = "0.10"

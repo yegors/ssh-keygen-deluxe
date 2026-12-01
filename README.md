@@ -1,40 +1,44 @@
 # SSH Key Generator
 
-A high-performance SSH Ed25519 key generator that searches for keys containing a specific sequence in their public key. Available in both **Rust** and **Go** implementations with the same command-line interface. The Rust version can also search on an NVIDIA GPU.
+A high-performance SSH Ed25519 key generator that searches for keys containing a specific sequence in their public key. Available in both **Rust** and **Go** implementations with the same command-line interface. The Rust version can also search on an NVIDIA GPU, or on the GPU of a Mac with Apple silicon.
 
 ## What It Does
 
-The tool generates Ed25519 key pairs until it finds one whose public key text contains your target sequence, then writes the pair in OpenSSH format. Both implementations use every CPU thread; the Rust version uses an NVIDIA GPU instead when one is available.
+The tool generates Ed25519 key pairs until it finds one whose public key text contains your target sequence, then writes the pair in OpenSSH format. Both implementations use every CPU thread. The Rust version uses the GPU instead when one is available: NVIDIA GPUs through CUDA on Linux and Windows, and Apple GPUs through Metal on macOS.
 
 ## Performance
 
-Measured on a Ryzen 9 9950X3D (16 cores, 32 threads) with an RTX 5090 on Windows 11, and on an Ubuntu workstation with four RTX PRO 6000 Blackwell Max-Q cards:
+Measured on a Ryzen 9 9950X3D (16 cores, 32 threads) with an RTX 5090 on Windows 11, on an Ubuntu workstation with four RTX PRO 6000 Blackwell Max-Q cards, and on a MacBook Pro with an M5 Max (18 CPU cores, 40 GPU cores) on macOS 27:
 
 | Implementation | Keys per second |
 |---|---|
 | 🦀 Rust on 4x RTX PRO 6000 Max-Q (300 W each) | ~840,000,000 |
 | 🦀 Rust on the GPU (RTX 5090, 600 W) | ~255,000,000 |
 | 🦀 Rust on 1x RTX PRO 6000 Max-Q (300 W) | ~213,000,000 |
+| 🦀 Rust on the GPU (M5 Max, 40 cores) | ~33,000,000 |
 | 🦀 Rust on the CPU (`NATIVE=1` build) | ~2,000,000 |
 | 🐹 Go | ~1,900,000 |
 | 🦀 Rust on the CPU (portable build) | ~1,800,000 |
+| 🦀 Rust on the CPU (M5 Max, 18 threads) | ~1,700,000 |
 
 Four cards ran 3.95 times as fast as one: each card searches independently, so speed scales almost perfectly with the number of GPUs.
 
+The M5 Max rate is the average over one minute. In a laptop, the GPU slows down when the laptop gets hot: after several minutes at full load, expect up to a quarter less.
+
 Average time to find a case-sensitive target:
 
-| Target length | 4x RTX PRO 6000 Max-Q | RTX 5090 | CPU (Rust, 32 threads) |
-|---|---|---|---|
-| 6 characters | ~2 seconds | ~7 seconds | ~17 minutes |
-| 7 characters | ~2.5 minutes | ~8 minutes | ~18 hours |
-| 8 characters | ~2.6 hours | ~8.5 hours | ~50 days |
-| 9 characters | ~7 days | ~23 days | ~9 years |
+| Target length | 4x RTX PRO 6000 Max-Q | RTX 5090 | M5 Max | CPU (Rust, 32 threads) |
+|---|---|---|---|---|
+| 6 characters | ~2 seconds | ~7 seconds | ~1 minute | ~17 minutes |
+| 7 characters | ~2.5 minutes | ~8 minutes | ~1 hour | ~18 hours |
+| 8 characters | ~2.6 hours | ~8.5 hours | ~2.7 days | ~50 days |
+| 9 characters | ~7 days | ~23 days | ~6 months | ~9 years |
 
 These are averages: the search is random, so any single run can take several times longer or much less.
 
-Almost all of the time goes into one elliptic-curve multiplication per candidate, which OpenSSH's key format makes unavoidable (the private key is stored as a seed, so candidates cannot be stepped incrementally). The Go version and the GPU kernel share one field inversion across each batch of candidates; the Rust CPU path derives each key with stock `ed25519-dalek`.
+Almost all of the time goes into one elliptic-curve multiplication per candidate, which OpenSSH's key format makes unavoidable (the private key is stored as a seed, so candidates cannot be stepped incrementally). The Go version and the GPU kernels share one field inversion across each batch of candidates; the Rust CPU path derives each key with stock `ed25519-dalek`. The Metal kernel also uses a larger precomputed table than the CUDA kernel (about 820 MB instead of 1 MB), so each key needs 12 point additions instead of 32. On the M5 Max, that made the search 1.9 times as fast.
 
-A GPU search runs every card it uses at full power (about 600 W on an RTX 5090, 300 W on an RTX PRO 6000 Max-Q) for as long as it lasts.
+A GPU search runs every card it uses at full power (about 600 W on an RTX 5090, 300 W on an RTX PRO 6000 Max-Q) for as long as it lasts. On a Mac, it keeps the GPU busy, so other apps that use the GPU run slower during the search.
 
 ## Requirements
 
@@ -59,11 +63,16 @@ Open a new terminal afterwards so `cargo` is on your `PATH`.
 winget install --id GoLang.Go --exact
 ```
 
-### GPU search (optional)
+### GPU search on Linux and Windows (optional)
 - An NVIDIA GPU of the GTX 10-series or newer (compute capability 6.1+)
 - An NVIDIA driver that supports CUDA 12.0 or newer
 - About 2 GB of free memory on each GPU used (mostly per-thread scratch space that CUDA reserves for every thread the card can run at once). A card that is busy with something else, such as a loaded model, fails with `out of memory`
 - Nothing else: the CUDA toolkit is **not** needed to build or run. The GPU code ships as PTX inside the binary and the driver compiles it for your card on first use.
+
+### GPU search on macOS (optional)
+- A Mac with Apple silicon. The Metal code was tested on an M5 Max with macOS 27.
+- About 1.7 GB of free memory while the search runs: about 820 MB for the precomputed table, and about as much again that macOS reserves as scratch space for the GPU threads. This memory stays in RAM until the search ends.
+- Nothing else: Xcode is **not** needed to build or run. The GPU code ships as source inside the binary, and macOS compiles it when the tool opens the GPU. The first run after a new build takes a few seconds longer for this compilation. macOS keeps the result for later runs.
 
 Without a usable GPU the tool searches on the CPU automatically. With several GPUs it uses all of them; each card runs its own search on independent random seeds, so speed scales with the number of cards.
 
@@ -106,7 +115,7 @@ cargo build --release --no-default-features --manifest-path src-rust\Cargo.toml 
 ```
 
 ### Tests
-GPU tests are skipped when no GPU is present; setting `REQUIRE_GPU=1` makes a missing GPU a failure instead. The soak test checks about 33 million GPU-derived keys against `ed25519-dalek` and takes about half a minute on an RTX 5090.
+GPU tests are skipped when no GPU is present; setting `REQUIRE_GPU=1` makes a missing GPU a failure instead. The soak test checks about 33 million GPU-derived keys against `ed25519-dalek`. It takes about half a minute on an RTX 5090 and about 20 seconds on an M5 Max.
 
 ```bash
 cd src-go && go test ./... && cd ..
@@ -130,6 +139,8 @@ The kernel source is `src-rust/gpu/vanity.cu`; the build embeds the generated `s
 powershell -ExecutionPolicy Bypass -File src-rust\gpu\build-ptx.ps1
 ```
 A unit test fails if the PTX was not regenerated after a change to the kernel. The curve and SHA-512 constants in the kernel come from `src-rust/gpu/consts.py`, which checks them against Python's `hashlib` and the RFC 8032 base point.
+
+The Metal kernel for macOS is `src-rust/gpu/vanity.metal`. macOS compiles it when the tool starts, so there is nothing to regenerate. It follows `vanity.cu` step by step, apart from the larger table, and uses the same constants, parameter layout and result layout. A change to one kernel usually needs the same change in the other. To compare launch sizes on a Mac, run `cargo test --release tuning -- --ignored --nocapture` in `src-rust`.
 
 ## Usage
 
@@ -158,8 +169,8 @@ A unit test fails if the PTX was not regenerated after a change to the kernel. T
 | `-f`, `--force` | Overwrite existing key files |
 | `-p`, `--passphrase` | Prompt for a passphrase (no echo) and encrypt the private key |
 | `-j`, `--threads N` | Number of worker threads for the CPU search (default: all CPU threads) |
-| `-d`, `--device DEVICE` | Rust only: `auto` (default) uses NVIDIA GPUs if any pass the self-test, else the CPU; `gpu` fails instead of falling back; `cpu` never uses the GPU |
-| `--gpus LIST` | Rust only: which GPUs to use, numbered as `nvidia-smi` shows them, e.g. `0` or `0,2` (default: all). With the default, a GPU that fails its self-test is skipped with a warning; a GPU named here must work |
+| `-d`, `--device DEVICE` | Rust only: `auto` (default) uses the GPUs (NVIDIA on Linux and Windows, Apple on macOS) if any pass the self-test, else the CPU; `gpu` fails instead of falling back; `cpu` never uses the GPU |
+| `--gpus LIST` | Rust only: which GPUs to use, numbered as `nvidia-smi` shows them, e.g. `0` or `0,2` (default: all). On macOS, the numbers follow the order in which Metal lists the GPUs; a Mac with Apple silicon has one GPU, `0`. With the default, a GPU that fails its self-test is skipped with a warning; a GPU named here must work |
 
 The target may only contain base64 characters (`A-Z a-z 0-9 + /`) and is matched against the 43 characters of the public key that actually depend on the key. The fixed `AAAAC3NzaC1lZDI1NTE5AAAAI` header never counts as a match.
 
@@ -192,7 +203,7 @@ Every key is an independent try, so the expected time *remaining* never shrinks 
 - **Passphrase:** with `-p` the private key is encrypted the way `ssh-keygen` does it (bcrypt KDF, AES-256-CTR). Without it the key is stored unencrypted and the tool says so. When stdin is not a terminal, the passphrase is read as one line from stdin; a leading byte-order mark, which Windows PowerShell 5.1 adds to piped text, is ignored. Windows PowerShell 5.1 can also replace non-ASCII characters in piped text with `?`, so on Windows prefer the interactive prompt or an ASCII passphrase.
 - **GPU randomness:** on the GPU, seeds are ChaCha20 keystream under a fresh 256-bit key drawn from the operating system's CSPRNG for every kernel launch (the same construction operating systems use for their own random generators), so no seed is ever produced twice.
 - **GPU results are re-checked on the CPU:** the GPU only reports which ChaCha20 block matched. The tool recomputes that seed with the audited `chacha20` crate, derives the key with `ed25519-dalek` and re-tests the pattern; a key that fails any of these is never saved. Before searching, a self-test compares the GPU with the CPU on the RFC 8032 test key, random seeds, ChaCha20 output and a full batch of the search kernel, and the GPU is not used if anything differs.
-- **GPU side channels:** the GPU's table lookups depend on secret key bytes, so unlike the CPU path they are not constant-time. That only matters if an attacker can run code on the same GPU while you search; use `--device cpu` if that is a concern. The ChaCha20 key is wiped from GPU memory after the search, but per-thread scratch memory on the GPU is not.
+- **GPU side channels:** the GPU's table lookups depend on secret key bytes, so unlike the CPU path they are not constant-time. That only matters if an attacker can run code on the same GPU while you search; use `--device cpu` if that is a concern. On a Mac, the GPU shares its memory and last-level cache with the CPU, so this also applies to programs that run on the CPU at the same time. The ChaCha20 key is wiped from GPU memory after the search, but per-thread scratch memory on the GPU is not.
 - **A vanity pattern is not authentication.** Anyone can generate another key with the same pattern at the same cost, so always verify the full fingerprint.
 
 ## Notes
