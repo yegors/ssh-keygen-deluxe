@@ -642,12 +642,10 @@ mod tests {
     #[cfg(feature = "gpu")]
     #[test]
     fn several_gpus_search_together() {
-        let Ok((mut gpus, _)) = gpu::open_gpus(Some(&[0])) else {
-            if std::env::var_os("REQUIRE_GPU").is_some() {
-                panic!("REQUIRE_GPU is set but no GPU opened");
-            }
+        if !gpu::tests::gpu_present() {
             return;
-        };
+        }
+        let (mut gpus, _) = gpu::open_gpus(Some(&[0])).expect("GPU 0 exists but does not work");
         gpus.push(gpu::Gpu::open(0).unwrap());
         let matcher = Matcher::new("Yeg", false).unwrap();
         let total = AtomicU64::new(0);
