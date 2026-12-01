@@ -1,7 +1,8 @@
-//! Key search on the GPU: NVIDIA GPUs through CUDA.
+//! Key search on the GPU: NVIDIA GPUs through CUDA on Linux and Windows,
+//! Apple GPUs through Metal on macOS.
 //!
-//! The backend compiles and launches the kernels. This module holds what
-//! does not depend on the GPU API: the kernel parameter layout, the search loop, the self-test
+//! Each backend compiles and launches the kernels. This module holds what the
+//! backends share: the kernel parameter layout, the search loop, the self-test
 //! and the CPU-side verification. Whether a usable GPU exists is decided at
 //! run time; without one the caller falls back to the CPU search.
 //!
@@ -9,8 +10,14 @@
 //! the CPU (see [`verify`]) before it is returned, so a GPU or driver fault
 //! can cost time but cannot produce a wrong or weak key.
 
+#[cfg(not(target_os = "macos"))]
 mod cuda;
+#[cfg(not(target_os = "macos"))]
 use cuda as backend;
+#[cfg(target_os = "macos")]
+mod metal;
+#[cfg(target_os = "macos")]
+use metal as backend;
 
 pub use backend::{device_count, Gpu};
 
@@ -351,7 +358,10 @@ pub(super) mod tests {
         line[prefix.len()..].trim().parse().expect(name)
     }
 
+    // Both kernels and the PTX are checked on every OS, so that a change to
+    // one kernel fails a test even where the other one is not compiled.
     const CUDA_KERNEL: &str = include_str!("gpu/vanity.cu");
+    const METAL_KERNEL: &str = include_str!("gpu/vanity.metal");
     const PTX: &str = include_str!("gpu/vanity.ptx");
 
     #[test]
@@ -367,6 +377,34 @@ pub(super) mod tests {
             format!("// source-sha256: {hash}"),
             "vanity.ptx is stale: run src-rust/gpu/build-ptx.ps1"
         );
+    }
+
+    /// The hex literals from `marker` to the end of its initializer, without
+    /// integer suffixes.
+    fn hex_literals_after(source: &str, marker: &str) -> Vec<String> {
+        let start = source.find(marker).expect(marker);
+        let end = start + source[start..].find("};").expect(marker);
+        source[start..end]
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|token| token.starts_with("0x"))
+            .map(|token| token.trim_end_matches(['U', 'L']).to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn kernels_share_constants_and_layout() {
+        for marker in ["FE_D2 =", "FE_BX =", "FE_BY =", "SHA512_K[80] =", "iv[8] ="] {
+            let cuda = hex_literals_after(CUDA_KERNEL, marker);
+            assert!(!cuda.is_empty(), "{marker}");
+            assert_eq!(cuda, hex_literals_after(METAL_KERNEL, marker), "{marker}");
+        }
+        for name in ["KEYS_PER_THREAD", "PARAM_WORDS", "SEARCHABLE", "MAX_NEEDLE"] {
+            assert_eq!(
+                define(CUDA_KERNEL, name),
+                define(METAL_KERNEL, name),
+                "{name}"
+            );
+        }
     }
 
     #[test]
