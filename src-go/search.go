@@ -30,19 +30,76 @@ const (
 	base64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 )
 
-// matcher tests whether the key-dependent part of an OpenSSH public key
-// contains the target string.
-type matcher struct {
-	needle []byte
-	fold   bool
+// keyType is the kind of key to generate.
+type keyType int
+
+const (
+	keyEd25519 keyType = iota
+	// keyMldsa44Ed25519 is the post-quantum hybrid of OpenSSH 10.6: ML-DSA-44
+	// plus Ed25519.
+	keyMldsa44Ed25519
+)
+
+// parseKeyType parses the name as given to ssh-keygen -t.
+func parseKeyType(name string) (keyType, error) {
+	switch name {
+	case "ed25519":
+		return keyEd25519, nil
+	case "mldsa44-ed25519":
+		return keyMldsa44Ed25519, nil
+	}
+	return 0, fmt.Errorf("unknown key type %q (possible values: ed25519, mldsa44-ed25519)", name)
 }
 
+func (k keyType) String() string {
+	if k == keyMldsa44Ed25519 {
+		return "mldsa44-ed25519"
+	}
+	return "ed25519"
+}
+
+// defaultOutput is the private key file name ssh-keygen would pick.
+func (k keyType) defaultOutput() string {
+	if k == keyMldsa44Ed25519 {
+		return "id_mldsa44_ed25519"
+	}
+	return "id_ed25519"
+}
+
+// searchableLen is how many characters of the public key text are searched.
+func (k keyType) searchableLen() int {
+	if k == keyMldsa44Ed25519 {
+		return mldsaSearchableLen
+	}
+	return searchableLen
+}
+
+// matcher tests whether the searched part of an OpenSSH public key contains
+// the target string.
+type matcher struct {
+	needle  []byte
+	fold    bool
+	keyType keyType
+	// masks has one entry per target character: bit v is set when the base64
+	// digit with value v is acceptable there (two bits for a letter in a
+	// case-insensitive search).
+	masks []uint64
+}
+
+// newMatcher makes a matcher for Ed25519 keys.
 func newMatcher(target string, caseInsensitive bool) (*matcher, error) {
+	return newMatcherFor(keyEd25519, target, caseInsensitive)
+}
+
+func newMatcherFor(kt keyType, target string, caseInsensitive bool) (*matcher, error) {
 	if target == "" {
 		return nil, errors.New("target sequence cannot be empty")
 	}
-	if len(target) > searchableLen {
-		return nil, fmt.Errorf("target is %d characters, but only %d characters of the public key depend on the key", len(target), searchableLen)
+	if n := kt.searchableLen(); len(target) > n {
+		if kt == keyMldsa44Ed25519 {
+			return nil, fmt.Errorf("target is %d characters, but only the first %d characters after the fixed header are searched for this key type", len(target), n)
+		}
+		return nil, fmt.Errorf("target is %d characters, but only %d characters of the public key depend on the key", len(target), n)
 	}
 	for _, c := range []byte(target) {
 		if bytes.IndexByte([]byte(base64Alphabet), c) < 0 {
@@ -53,11 +110,51 @@ func newMatcher(target string, caseInsensitive bool) (*matcher, error) {
 	if caseInsensitive {
 		needle = bytes.ToLower(needle)
 	}
-	return &matcher{needle: needle, fold: caseInsensitive}, nil
+	masks := make([]uint64, len(needle))
+	for i, c := range needle {
+		masks[i] = 1 << uint(bytes.IndexByte([]byte(base64Alphabet), c))
+		if caseInsensitive && c >= 'a' && c <= 'z' {
+			masks[i] |= 1 << uint(bytes.IndexByte([]byte(base64Alphabet), c-('a'-'A')))
+		}
+	}
+	return &matcher{needle: needle, fold: caseInsensitive, keyType: kt, masks: masks}, nil
 }
 
-// match reports whether the public key's base64 text contains the target.
-// It does not allocate.
+// matchRho reports whether the 42 characters that encode rho, the first 32
+// bytes of an ML-DSA-44 public key, contain the target. It works on base64
+// digits directly: character i is bits 6i..6i+5 of rho. It does not allocate.
+func (m *matcher) matchRho(rho *[32]byte) bool {
+	var digits [mldsaSearchableLen]byte
+	for g := 0; g < 10; g++ {
+		v := uint32(rho[3*g])<<16 | uint32(rho[3*g+1])<<8 | uint32(rho[3*g+2])
+		digits[4*g] = byte(v >> 18)
+		digits[4*g+1] = byte(v>>12) & 63
+		digits[4*g+2] = byte(v>>6) & 63
+		digits[4*g+3] = byte(v) & 63
+	}
+	// 30 bytes made 40 digits; the last two bytes hold two more.
+	tail := uint32(rho[30])<<8 | uint32(rho[31])
+	digits[40] = byte(tail >> 10)
+	digits[41] = byte(tail>>4) & 63
+
+	first, n := m.masks[0], len(m.masks)
+positions:
+	for pos := 0; pos+n <= mldsaSearchableLen; pos++ {
+		if first>>digits[pos]&1 == 0 {
+			continue
+		}
+		for k := 1; k < n; k++ {
+			if m.masks[k]>>digits[pos+k]&1 == 0 {
+				continue positions
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// match reports whether an Ed25519 public key's base64 text contains the
+// target. It does not allocate.
 func (m *matcher) match(pub []byte) bool {
 	var raw [33]byte
 	raw[0] = 0x20 // last byte of the fixed header: length prefix of the key
@@ -85,7 +182,7 @@ func (m *matcher) expectedAttempts() float64 {
 			p *= 1.0 / 64.0
 		}
 	}
-	positions := float64(searchableLen - len(m.needle) + 1)
+	positions := float64(m.keyType.searchableLen() - len(m.needle) + 1)
 	if p*positions >= 1 {
 		return 1
 	}
@@ -162,9 +259,12 @@ func (b *batch) derive() {
 	}
 }
 
+// result is what a search worker reports: an Ed25519 key, an
+// ssh-mldsa44-ed25519 key, or an error.
 type result struct {
-	priv ed25519.PrivateKey
-	err  error
+	priv      ed25519.PrivateKey
+	composite *compositeKey
+	err       error
 }
 
 // search generates keys until one matches or stop is set. results must be

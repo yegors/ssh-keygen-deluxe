@@ -22,6 +22,7 @@ import (
 )
 
 type options struct {
+	keyType         keyType
 	target          string
 	caseInsensitive bool
 	output          string
@@ -35,15 +36,23 @@ func parseArgs(args []string) (*options, error) {
 	fs := flag.NewFlagSet("ssh-keygen", flag.ContinueOnError)
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage: %s [options] <target_sequence>\n\nOptions:\n", os.Args[0])
+		fmt.Fprintln(fs.Output(), "  -t, --type TYPE    key type: ed25519 (default) or mldsa44-ed25519, the post-quantum hybrid of OpenSSH 10.6")
 		fmt.Fprintln(fs.Output(), "  --ci               case-insensitive search")
-		fmt.Fprintln(fs.Output(), "  -o, --output PATH  private key file (default id_ed25519); public key goes to PATH.pub")
+		fmt.Fprintln(fs.Output(), "  -o, --output PATH  private key file (default id_ed25519 or id_mldsa44_ed25519); public key goes to PATH.pub")
 		fmt.Fprintln(fs.Output(), "  -f, --force        overwrite existing key files")
 		fmt.Fprintln(fs.Output(), "  -p, --passphrase   prompt for a passphrase and encrypt the private key")
 		fmt.Fprintln(fs.Output(), "  -j, --threads N    number of worker threads (default: all CPU threads)")
 	}
+	typeName, outputSet := "ed25519", false
+	fs.StringVar(&typeName, "t", typeName, "")
+	fs.StringVar(&typeName, "type", typeName, "")
 	fs.BoolVar(&o.caseInsensitive, "ci", false, "")
-	fs.StringVar(&o.output, "o", "id_ed25519", "")
-	fs.StringVar(&o.output, "output", "id_ed25519", "")
+	setOutput := func(path string) error {
+		o.output, outputSet = path, true
+		return nil
+	}
+	fs.Func("o", "", setOutput)
+	fs.Func("output", "", setOutput)
 	fs.BoolVar(&o.force, "f", false, "")
 	fs.BoolVar(&o.force, "force", false, "")
 	fs.BoolVar(&o.passphrase, "p", false, "")
@@ -58,6 +67,13 @@ func parseArgs(args []string) (*options, error) {
 		return nil, errors.New("expected exactly one target sequence")
 	}
 	o.target = fs.Arg(0)
+	var err error
+	if o.keyType, err = parseKeyType(typeName); err != nil {
+		return nil, err
+	}
+	if !outputSet {
+		o.output = o.keyType.defaultOutput()
+	}
 	if o.output == "" {
 		return nil, errors.New("output path cannot be empty")
 	}
@@ -213,6 +229,18 @@ func marshalKeyPair(priv ed25519.PrivateKey, passphrase []byte) (privPEM, pubLin
 	return pem.EncodeToMemory(block), ssh.MarshalAuthorizedKey(sshPub), ssh.FingerprintSHA256(sshPub), nil
 }
 
+// publicKeySummary is the public key as shown on screen. An
+// ssh-mldsa44-ed25519 key is 1828 characters long, so only its start, where
+// the target is, is printed.
+func publicKeySummary(kt keyType, pubLine []byte, pubPath string) string {
+	line := strings.TrimSpace(string(pubLine))
+	if kt != keyMldsa44Ed25519 {
+		return line
+	}
+	shown := len(mldsaKeyTypeName) + 1 + 36 + mldsaSearchableLen
+	return fmt.Sprintf("%s... (%d more characters; the whole key is in %s)", line[:shown], len(line)-shown, pubPath)
+}
+
 func run() error {
 	opts, err := parseArgs(os.Args[1:])
 	if err != nil {
@@ -221,7 +249,7 @@ func run() error {
 		}
 		return err
 	}
-	m, err := newMatcher(opts.target, opts.caseInsensitive)
+	m, err := newMatcherFor(opts.keyType, opts.target, opts.caseInsensitive)
 	if err != nil {
 		return err
 	}
@@ -245,7 +273,7 @@ func run() error {
 	if opts.caseInsensitive {
 		searchType = "case-insensitive"
 	}
-	fmt.Printf("Searching for ed25519 key containing: %s (%s)\n", opts.target, searchType)
+	fmt.Printf("Searching for %s key containing: %s (%s)\n", opts.keyType, opts.target, searchType)
 	fmt.Printf("Using %d worker threads; expect about %s attempts on average\n",
 		opts.workers, formatCount(m.expectedAttempts()))
 
@@ -266,7 +294,11 @@ func run() error {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			search(m, &total, &stop, results)
+			if opts.keyType == keyMldsa44Ed25519 {
+				searchMldsa(m, &total, &stop, results)
+			} else {
+				search(m, &total, &stop, results)
+			}
 		}()
 	}
 
@@ -289,7 +321,13 @@ func run() error {
 		return res.err
 	}
 
-	privPEM, pubLine, fingerprint, err := marshalKeyPair(res.priv, passphrase)
+	var privPEM, pubLine []byte
+	var fingerprint string
+	if res.composite != nil {
+		privPEM, pubLine, fingerprint, err = res.composite.marshal(passphrase)
+	} else {
+		privPEM, pubLine, fingerprint, err = marshalKeyPair(res.priv, passphrase)
+	}
 	if err != nil {
 		return err
 	}
@@ -308,10 +346,13 @@ func run() error {
 	}
 
 	fmt.Printf("Keys written to %s and %s\n", privPath, pubPath)
-	fmt.Printf("Public key: %s\n", strings.TrimSpace(string(pubLine)))
+	fmt.Printf("Public key: %s\n", publicKeySummary(opts.keyType, pubLine, pubPath))
 	fmt.Printf("Fingerprint: %s\n", fingerprint)
 	if passphrase == nil {
 		fmt.Printf("Note: the private key is not passphrase-protected. Add one with: ssh-keygen -p -f %s\n", privPath)
+	}
+	if opts.keyType == keyMldsa44Ed25519 {
+		fmt.Println("Note: this key type needs OpenSSH 10.6 or newer on both the client and the server.")
 	}
 	return nil
 }

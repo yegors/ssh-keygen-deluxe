@@ -19,7 +19,16 @@ mod metal;
 #[cfg(target_os = "macos")]
 use metal as backend;
 
+/// The search for ssh-mldsa44-ed25519 keys. Only the CUDA backend has a
+/// kernel for it so far.
+#[cfg(not(target_os = "macos"))]
+mod mldsa;
+
 pub use backend::{device_count, Gpu};
+
+/// Whether [`Gpu::search_mldsa`] works with this backend. Where it does not,
+/// ssh-mldsa44-ed25519 keys are searched for on the CPU.
+pub const SEARCHES_MLDSA: bool = cfg!(not(target_os = "macos"));
 
 use crate::search::Matcher;
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
@@ -120,7 +129,8 @@ impl Gpu {
         Ok(())
     }
 
-    /// Searches until a verified match is found or `stop` is set.
+    /// Searches for an Ed25519 key until a verified match is found or `stop`
+    /// is set.
     pub fn search(
         &self,
         matcher: &Matcher,
@@ -128,26 +138,33 @@ impl Gpu {
         stop: &AtomicBool,
     ) -> Result<Option<SigningKey>, String> {
         let mut session = self.search_session()?;
-        let outcome = search_loop(&mut session, self.keys_per_launch(), matcher, total, stop);
+        let outcome = search_loop(self.keys_per_launch(), total, stop, |key, nonce| {
+            let words = Zeroizing::new(param_words(key, nonce, Some(matcher)));
+            session.launch(&words)
+        })
+        .and_then(|found| match found {
+            Some((key, nonce, found)) => verify(matcher, &key, &nonce, &found).map(Some),
+            None => Ok(None),
+        });
         // The ChaCha20 key in the parameter buffer would let anyone reading
         // GPU memory recompute the seeds of the last launch, including a
         // winning one.
-        let wiped = session.wipe();
-        match (outcome, wiped) {
-            (Ok(key), Ok(())) => Ok(key),
-            (Ok(_), Err(e)) => Err(format!("clearing GPU memory: {e}")),
-            (Err(e), _) => Err(e),
-        }
+        finish_search(outcome, session.wipe())
     }
 }
 
+/// A match as a search kernel reports it, with the ChaCha20 key and nonce of
+/// the launch that found it.
+type Found = (Zeroizing<[u8; 32]>, [u8; 12], [u32; RESULT_WORDS]);
+
+/// Runs `launch` again and again, each time with a fresh ChaCha20 key, until
+/// it reports a match or `stop` is set. The match is not verified yet.
 fn search_loop(
-    session: &mut backend::Session<'_>,
     keys_per_launch: u64,
-    matcher: &Matcher,
     total: &AtomicU64,
     stop: &AtomicBool,
-) -> Result<Option<SigningKey>, String> {
+    mut launch: impl FnMut(&[u8; 32], &[u8; 12]) -> Result<[u32; RESULT_WORDS], String>,
+) -> Result<Option<Found>, String> {
     let mut launch_index = 0u64;
     while !stop.load(Ordering::Relaxed) {
         // A fresh ChaCha20 key from the OS for every launch, so no keystream
@@ -157,18 +174,44 @@ fn search_loop(
             .try_fill_bytes(&mut key[..])
             .map_err(|e| format!("reading system randomness: {e}"))?;
         let nonce = launch_nonce(launch_index);
-        let words = Zeroizing::new(param_words(&key, &nonce, Some(matcher)));
 
-        let found = session.launch(&words)?;
+        let found = launch(&key, &nonce)?;
         total.fetch_add(keys_per_launch, Ordering::Relaxed);
 
         if found[0] != 0 {
             stop.store(true, Ordering::Relaxed);
-            return verify(matcher, &key, &nonce, &found).map(Some);
+            return Ok(Some((key, nonce, found)));
         }
         launch_index += 1;
     }
     Ok(None)
+}
+
+/// The result of a search, unless clearing the GPU's copy of the ChaCha20 key
+/// failed.
+fn finish_search<K>(
+    outcome: Result<Option<K>, String>,
+    wiped: Result<(), String>,
+) -> Result<Option<K>, String> {
+    match (outcome, wiped) {
+        (Ok(key), Ok(())) => Ok(key),
+        (Ok(_), Err(e)) => Err(format!("clearing GPU memory: {e}")),
+        (Err(e), _) => Err(e),
+    }
+}
+
+/// The Metal backend has no kernel for ssh-mldsa44-ed25519 keys yet; callers
+/// check [`SEARCHES_MLDSA`] and search on the CPU instead.
+#[cfg(target_os = "macos")]
+impl Gpu {
+    pub fn search_mldsa(
+        &self,
+        _matcher: &Matcher,
+        _total: &AtomicU64,
+        _stop: &AtomicBool,
+    ) -> Result<Option<crate::mldsa::CompositeKey>, String> {
+        Err("this GPU cannot search for ssh-mldsa44-ed25519 keys".into())
+    }
 }
 
 /// Rebuilds a GPU match on the CPU: the seed from an audited ChaCha20, the
@@ -191,6 +234,18 @@ fn verify(
     let seed = Zeroizing::new(seed);
     let signing = SigningKey::from_bytes(&seed);
 
+    let public = signing.verifying_key().to_bytes();
+    if public != reported_bytes(found) {
+        return Err("GPU result failed verification (public key mismatch); this is a bug".into());
+    }
+    if !matcher.matches(&public) {
+        return Err("GPU result failed verification (pattern mismatch); this is a bug".into());
+    }
+    Ok(signing)
+}
+
+/// The 32 bytes a search kernel reports with a match (result words 3 to 10).
+fn reported_bytes(found: &[u32; RESULT_WORDS]) -> [u8; 32] {
     let mut reported = [0u8; 32];
     for (chunk, word) in reported
         .as_chunks_mut::<4>()
@@ -200,14 +255,7 @@ fn verify(
     {
         chunk.copy_from_slice(&word.to_le_bytes());
     }
-    let public = signing.verifying_key().to_bytes();
-    if public != reported {
-        return Err("GPU result failed verification (public key mismatch); this is a bug".into());
-    }
-    if !matcher.matches(&public) {
-        return Err("GPU result failed verification (pattern mismatch); this is a bug".into());
-    }
-    Ok(signing)
+    reported
 }
 
 /// The nonce only has to differ between launches that share a key; keys are
@@ -318,7 +366,7 @@ pub(super) mod tests {
     }
 
     /// Runs `check` over `items` on every CPU thread.
-    fn par_check<T: Sync>(items: &[T], check: impl Fn(usize, &T) + Sync) {
+    pub(in crate::gpu) fn par_check<T: Sync>(items: &[T], check: impl Fn(usize, &T) + Sync) {
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         let chunk = items.len().div_ceil(threads).max(1);
         std::thread::scope(|s| {

@@ -65,7 +65,7 @@ build_go() {
     mkdir -p dist
     
     if ! check_command go; then
-        echo "Error: Go is not installed. Please install Go 1.24 or later." >&2
+        echo "Error: Go is not installed. Please install Go 1.25 or later." >&2
         return 1
     fi
     

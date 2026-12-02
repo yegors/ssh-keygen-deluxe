@@ -19,9 +19,12 @@ target/
 # SSH Key files
 id_ed25519
 id_ed25519.pub
+id_mldsa44_ed25519
 *.pem
 *.key
 *.pub
+# ...except the OpenSSH reference keys the tests read.
+!testdata/openssh/*.pub
 
 # IDE and Editor files
 .vscode/

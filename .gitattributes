@@ -3,3 +3,6 @@
 src-rust/gpu/vanity.cu text eol=lf
 src-rust/gpu/vanity.metal text eol=lf
 src-rust/gpu/vanity.ptx text eol=lf -diff linguist-generated
+
+# Reference keys copied from OpenSSH; tests compare them byte for byte.
+testdata/** text eol=lf
