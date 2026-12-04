@@ -8,11 +8,15 @@ ed25519-dalek = "2.1"
 # default-features = false drops the ECDSA curves this tool never uses.
 # "getrandom" provides OsRng; "encryption" provides passphrase protection.
 ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "std", "encryption", "getrandom"] }
-base64ct = "1.6"
+base64ct = { version = "1.6", features = ["alloc"] }
 zeroize = "1.7"
 clap = "4.5"
 ctrlc = "3.4"
 rpassword = "7.3"
+# ML-DSA-44 key generation for ssh-mldsa44-ed25519 keys; "keccak" is the
+# permutation behind the fast search for them.
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "zeroize"] }
+keccak = "0.2"
 
 chacha20 = { version = "0.9", optional = true }
 

@@ -3,6 +3,7 @@
 //! The kernels live in `vanity.cu` and are embedded as PTX, so building needs
 //! no CUDA toolkit and running needs only the NVIDIA driver.
 
+use super::mldsa::MLDSA_PARAM_WORDS;
 use super::{PARAM_WORDS, RESULT_WORDS};
 use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{
@@ -21,6 +22,11 @@ const TABLE_WORDS: usize = 32 * 256 * 15;
 
 pub(super) const THREADS_PER_GROUP: u32 = 128;
 const BLOCKS_PER_SM: u32 = 8;
+/// ChaCha20 blocks, two seeds each, that one GPU thread works through per
+/// launch of the ML-DSA kernel. A candidate there costs one hash instead of an
+/// elliptic-curve multiplication, so a launch tries many more of them; with
+/// fewer, most of the time would go into starting launches.
+const MLDSA_BLOCKS_PER_THREAD: u32 = 512;
 /// CUDA 12.0; the bindings are generated against this API version.
 const MIN_DRIVER_VERSION: i32 = 12000;
 
@@ -75,6 +81,8 @@ pub struct Gpu {
     search_dump: CudaFunction,
     derive: CudaFunction,
     chacha: CudaFunction,
+    mldsa_search: CudaFunction,
+    mldsa_dump: CudaFunction,
     grid: u32,
 }
 
@@ -112,6 +120,8 @@ impl Gpu {
             search_dump: load("search_dump")?,
             derive: load("derive")?,
             chacha: load("chacha_blocks")?,
+            mldsa_search: load("mldsa_search")?,
+            mldsa_dump: load("mldsa_dump")?,
             grid: (sms.max(1) as u32) * BLOCKS_PER_SM,
             stream,
         };
@@ -133,6 +143,7 @@ impl Gpu {
             .map_err(gpu_err("building the GPU table"))?;
 
         gpu.self_test()?;
+        gpu.mldsa_self_test()?;
         Ok(gpu)
     }
 
@@ -148,6 +159,17 @@ impl Gpu {
         self.grid as u64 * THREADS_PER_GROUP as u64 * KEYS_PER_THREAD as u64
     }
 
+    /// ChaCha20 blocks per thread for the ML-DSA kernel, kept low enough that
+    /// the 32-bit block counter cannot wrap within a launch.
+    pub(super) fn mldsa_blocks_per_thread(&self) -> u32 {
+        let threads = self.grid as u64 * THREADS_PER_GROUP as u64;
+        MLDSA_BLOCKS_PER_THREAD.min((u32::MAX as u64 / threads.max(1)) as u32)
+    }
+
+    pub fn mldsa_keys_per_launch(&self) -> u64 {
+        self.grid as u64 * THREADS_PER_GROUP as u64 * self.mldsa_blocks_per_thread() as u64 * 2
+    }
+
     fn launch_config(&self) -> LaunchConfig {
         LaunchConfig {
             grid_dim: (self.grid, 1, 1),
@@ -157,6 +179,20 @@ impl Gpu {
     }
 
     pub(super) fn search_session(&self) -> Result<Session<'_>, String> {
+        self.session(&self.search, Some(&self.table), PARAM_WORDS)
+    }
+
+    /// A session of the ML-DSA search kernel, which takes no table.
+    pub(super) fn mldsa_session(&self) -> Result<Session<'_>, String> {
+        self.session(&self.mldsa_search, None, MLDSA_PARAM_WORDS)
+    }
+
+    fn session<'a>(
+        &'a self,
+        kernel: &'a CudaFunction,
+        table: Option<&'a CudaSlice<u64>>,
+        param_words: usize,
+    ) -> Result<Session<'a>, String> {
         let alloc = |words| {
             self.stream
                 .alloc_zeros::<u32>(words)
@@ -164,7 +200,9 @@ impl Gpu {
         };
         Ok(Session {
             gpu: self,
-            params: alloc(PARAM_WORDS)?,
+            kernel,
+            table,
+            params: alloc(param_words)?,
             result: alloc(RESULT_WORDS)?,
         })
     }
@@ -261,27 +299,82 @@ impl Gpu {
             hits.into_iter().map(|h| h != 0).collect(),
         ))
     }
+
+    /// Runs the real ML-DSA search kernel on `grid` blocks but returns every
+    /// public seed it derived and the kernel's own match decision for each.
+    /// `blocks_per_thread` must be the value in `params`.
+    pub(super) fn mldsa_dump(
+        &self,
+        params: &[u32; MLDSA_PARAM_WORDS],
+        grid: u32,
+        blocks_per_thread: u32,
+    ) -> Result<(Vec<[u8; 32]>, Vec<bool>), String> {
+        let n = grid as usize * THREADS_PER_GROUP as usize * blocks_per_thread as usize * 2;
+        let err = || gpu_err("running the GPU search");
+        let params = self.stream.clone_htod(&params[..]).map_err(err())?;
+        let mut rhos = self.stream.alloc_zeros::<u8>(32 * n).map_err(err())?;
+        let mut hits = self.stream.alloc_zeros::<u8>(n).map_err(err())?;
+        let mut args = self.stream.launch_builder(&self.mldsa_dump);
+        args.arg(&params).arg(&mut rhos).arg(&mut hits);
+        // SAFETY: argument types and sizes match `mldsa_dump` in vanity.cu.
+        unsafe {
+            args.launch(LaunchConfig {
+                grid_dim: (grid, 1, 1),
+                block_dim: (THREADS_PER_GROUP, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(err())?;
+        let rhos = self.stream.clone_dtoh(&rhos).map_err(err())?;
+        let hits = self.stream.clone_dtoh(&hits).map_err(err())?;
+        Ok((
+            rhos.as_chunks::<32>().0.to_vec(),
+            hits.into_iter().map(|h| h != 0).collect(),
+        ))
+    }
 }
 
-/// The device buffers of one search: its parameters and its result.
+/// One search kernel and the device buffers of one search with it: its
+/// parameters and its result.
 pub(super) struct Session<'a> {
     gpu: &'a Gpu,
+    kernel: &'a CudaFunction,
+    /// The precomputed curve table, for the kernel that takes one.
+    table: Option<&'a CudaSlice<u64>>,
     params: CudaSlice<u32>,
     result: CudaSlice<u32>,
 }
 
 impl Session<'_> {
-    /// Runs one launch of the search kernel and returns its result words.
+    /// Runs one launch of the Ed25519 search kernel and returns its result
+    /// words.
     pub(super) fn launch(
         &mut self,
         words: &[u32; PARAM_WORDS],
     ) -> Result<[u32; RESULT_WORDS], String> {
+        self.run(words)
+    }
+
+    /// The same for a session of the ML-DSA search kernel.
+    pub(super) fn launch_mldsa(
+        &mut self,
+        words: &[u32; MLDSA_PARAM_WORDS],
+    ) -> Result<[u32; RESULT_WORDS], String> {
+        self.run(words)
+    }
+
+    fn run(&mut self, words: &[u32]) -> Result<[u32; RESULT_WORDS], String> {
         let gpu = self.gpu;
         let found = (|| -> Result<Vec<u32>, cudarc::driver::DriverError> {
-            gpu.stream.memcpy_htod(&words[..], &mut self.params)?;
-            let mut args = gpu.stream.launch_builder(&gpu.search);
-            args.arg(&gpu.table).arg(&self.params).arg(&mut self.result);
-            // SAFETY: argument types and sizes match `search` in vanity.cu.
+            gpu.stream.memcpy_htod(words, &mut self.params)?;
+            let mut args = gpu.stream.launch_builder(self.kernel);
+            if let Some(table) = self.table {
+                args.arg(table);
+            }
+            args.arg(&self.params).arg(&mut self.result);
+            // SAFETY: argument types and sizes match `search` and
+            // `mldsa_search` in vanity.cu; each session is built with the
+            // table and parameter size of its own kernel.
             unsafe { args.launch(gpu.launch_config()) }?;
             gpu.stream.clone_dtoh(&self.result)
         })()
@@ -342,6 +435,39 @@ mod tuning {
             });
             let rate = total.load(Ordering::Relaxed) as f64 / start.elapsed().as_secs_f64();
             eprintln!("{per_sm:>3} blocks/SM: {:>6.1} M keys/s", rate / 1e6);
+        }
+    }
+
+    /// The same for the ML-DSA search kernel.
+    #[test]
+    #[ignore]
+    fn mldsa_grid_sizes() {
+        let mut gpu = Gpu::open(0).expect("GPU");
+        let matcher = Matcher::for_key(
+            crate::search::KeyType::Mldsa44Ed25519,
+            &"z".repeat(40),
+            false,
+        )
+        .unwrap();
+        let base = gpu.grid / BLOCKS_PER_SM;
+        for per_sm in [2, 4, 8, 16, 32] {
+            gpu.grid = base * per_sm;
+            let total = AtomicU64::new(0);
+            let stop = AtomicBool::new(false);
+            let start = Instant::now();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(Duration::from_secs(4));
+                    stop.store(true, Ordering::Relaxed);
+                });
+                assert!(gpu.search_mldsa(&matcher, &total, &stop).unwrap().is_none());
+            });
+            let rate = total.load(Ordering::Relaxed) as f64 / start.elapsed().as_secs_f64();
+            eprintln!(
+                "{per_sm:>3} blocks/SM, {} keys/launch: {:>7.1} M keys/s",
+                gpu.mldsa_keys_per_launch(),
+                rate / 1e6
+            );
         }
     }
 }
