@@ -3,8 +3,9 @@
 //! The kernels live in `vanity.cu` and are embedded as PTX, so building needs
 //! no CUDA toolkit and running needs only the NVIDIA driver.
 
-use super::mldsa::MLDSA_PARAM_WORDS;
+use super::mldsa::{self, MLDSA_PARAM_WORDS};
 use super::{PARAM_WORDS, RESULT_WORDS};
+use crate::search::KeyType;
 use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
@@ -75,6 +76,7 @@ pub fn device_count() -> Result<usize, String> {
 pub struct Gpu {
     ordinal: usize,
     name: String,
+    key_type: KeyType,
     stream: Arc<CudaStream>,
     table: CudaSlice<u64>,
     search: CudaFunction,
@@ -87,8 +89,9 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// Opens GPU `ordinal`, builds the precomputed table and runs a self-test.
-    pub fn open(ordinal: usize) -> Result<Self, String> {
+    /// Opens GPU `ordinal` to search for `key_type` keys: builds the
+    /// precomputed table and runs the self-test of that search.
+    pub fn open(ordinal: usize, key_type: KeyType) -> Result<Self, String> {
         let count = device_count()?;
         if ordinal >= count {
             return Err(format!(
@@ -113,6 +116,7 @@ impl Gpu {
         let mut gpu = Self {
             ordinal,
             name,
+            key_type,
             table: stream
                 .alloc_zeros::<u64>(TABLE_WORDS)
                 .map_err(gpu_err("allocating GPU memory"))?,
@@ -142,8 +146,10 @@ impl Gpu {
             .synchronize()
             .map_err(gpu_err("building the GPU table"))?;
 
-        gpu.self_test()?;
-        gpu.mldsa_self_test()?;
+        match key_type {
+            KeyType::Ed25519 => gpu.self_test()?,
+            KeyType::Mldsa44Ed25519 => gpu.mldsa_self_test()?,
+        }
         Ok(gpu)
     }
 
@@ -155,6 +161,10 @@ impl Gpu {
         self.ordinal
     }
 
+    pub(super) fn key_type(&self) -> KeyType {
+        self.key_type
+    }
+
     pub fn keys_per_launch(&self) -> u64 {
         self.grid as u64 * THREADS_PER_GROUP as u64 * KEYS_PER_THREAD as u64
     }
@@ -163,7 +173,7 @@ impl Gpu {
     /// the 32-bit block counter cannot wrap within a launch.
     pub(super) fn mldsa_blocks_per_thread(&self) -> u32 {
         let threads = self.grid as u64 * THREADS_PER_GROUP as u64;
-        MLDSA_BLOCKS_PER_THREAD.min((u32::MAX as u64 / threads.max(1)) as u32)
+        MLDSA_BLOCKS_PER_THREAD.min(mldsa::max_blocks_per_thread(threads))
     }
 
     pub fn mldsa_keys_per_launch(&self) -> u64 {
@@ -178,21 +188,20 @@ impl Gpu {
         }
     }
 
-    pub(super) fn search_session(&self) -> Result<Session<'_>, String> {
-        self.session(&self.search, Some(&self.table), PARAM_WORDS)
+    pub(super) fn search_session(&self) -> Result<Session<'_, PARAM_WORDS>, String> {
+        self.session(&self.search, Some(&self.table))
     }
 
     /// A session of the ML-DSA search kernel, which takes no table.
-    pub(super) fn mldsa_session(&self) -> Result<Session<'_>, String> {
-        self.session(&self.mldsa_search, None, MLDSA_PARAM_WORDS)
+    pub(super) fn mldsa_session(&self) -> Result<Session<'_, MLDSA_PARAM_WORDS>, String> {
+        self.session(&self.mldsa_search, None)
     }
 
-    fn session<'a>(
+    fn session<'a, const N: usize>(
         &'a self,
         kernel: &'a CudaFunction,
         table: Option<&'a CudaSlice<u64>>,
-        param_words: usize,
-    ) -> Result<Session<'a>, String> {
+    ) -> Result<Session<'a, N>, String> {
         let alloc = |words| {
             self.stream
                 .alloc_zeros::<u32>(words)
@@ -202,7 +211,7 @@ impl Gpu {
             gpu: self,
             kernel,
             table,
-            params: alloc(param_words)?,
+            params: alloc(N)?,
             result: alloc(RESULT_WORDS)?,
         })
     }
@@ -336,7 +345,7 @@ impl Gpu {
 
 /// One search kernel and the device buffers of one search with it: its
 /// parameters and its result.
-pub(super) struct Session<'a> {
+pub(super) struct Session<'a, const N: usize> {
     gpu: &'a Gpu,
     kernel: &'a CudaFunction,
     /// The precomputed curve table, for the kernel that takes one.
@@ -345,28 +354,12 @@ pub(super) struct Session<'a> {
     result: CudaSlice<u32>,
 }
 
-impl Session<'_> {
-    /// Runs one launch of the Ed25519 search kernel and returns its result
-    /// words.
-    pub(super) fn launch(
-        &mut self,
-        words: &[u32; PARAM_WORDS],
-    ) -> Result<[u32; RESULT_WORDS], String> {
-        self.run(words)
-    }
-
-    /// The same for a session of the ML-DSA search kernel.
-    pub(super) fn launch_mldsa(
-        &mut self,
-        words: &[u32; MLDSA_PARAM_WORDS],
-    ) -> Result<[u32; RESULT_WORDS], String> {
-        self.run(words)
-    }
-
-    fn run(&mut self, words: &[u32]) -> Result<[u32; RESULT_WORDS], String> {
+impl<const N: usize> Session<'_, N> {
+    /// Runs one launch of the search kernel and returns its result words.
+    pub(super) fn launch(&mut self, words: &[u32; N]) -> Result<[u32; RESULT_WORDS], String> {
         let gpu = self.gpu;
         let found = (|| -> Result<Vec<u32>, cudarc::driver::DriverError> {
-            gpu.stream.memcpy_htod(words, &mut self.params)?;
+            gpu.stream.memcpy_htod(&words[..], &mut self.params)?;
             let mut args = gpu.stream.launch_builder(self.kernel);
             if let Some(table) = self.table {
                 args.arg(table);
@@ -414,11 +407,12 @@ mod tuning {
     use std::time::{Duration, Instant};
 
     /// Keys per second of the real search kernel at several grid sizes.
-    /// `cargo test --release tuning -- --ignored --nocapture`
+    /// `cargo test --release tuning -- --ignored --nocapture --test-threads=1`
+    /// (one test at a time, or the tuning tests share the GPU)
     #[test]
     #[ignore]
     fn grid_sizes() {
-        let mut gpu = Gpu::open(0).expect("GPU");
+        let mut gpu = Gpu::open(0, KeyType::Ed25519).expect("GPU");
         let matcher = Matcher::new(&"z".repeat(40), false).unwrap();
         let base = gpu.grid / BLOCKS_PER_SM;
         for per_sm in [2, 4, 8, 16, 32] {
@@ -442,7 +436,7 @@ mod tuning {
     #[test]
     #[ignore]
     fn mldsa_grid_sizes() {
-        let mut gpu = Gpu::open(0).expect("GPU");
+        let mut gpu = Gpu::open(0, KeyType::Mldsa44Ed25519).expect("GPU");
         let matcher = Matcher::for_key(
             crate::search::KeyType::Mldsa44Ed25519,
             &"z".repeat(40),
