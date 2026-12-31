@@ -19,18 +19,12 @@ mod metal;
 #[cfg(target_os = "macos")]
 use metal as backend;
 
-/// The search for ssh-mldsa44-ed25519 keys. Only the CUDA backend has a
-/// kernel for it so far.
-#[cfg(not(target_os = "macos"))]
+/// The search for ssh-mldsa44-ed25519 keys, on either backend.
 mod mldsa;
 
 pub use backend::{device_count, Gpu};
 
-/// Whether [`Gpu::search_mldsa`] works with this backend. Where it does not,
-/// ssh-mldsa44-ed25519 keys are searched for on the CPU.
-pub const SEARCHES_MLDSA: bool = cfg!(not(target_os = "macos"));
-
-use crate::search::Matcher;
+use crate::search::{KeyType, Matcher};
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use chacha20::ChaCha20;
 use ed25519_dalek::SigningKey;
@@ -44,10 +38,14 @@ const PARAM_WORDS: usize = 24;
 const RESULT_WORDS: usize = 11;
 
 /// Opens the selected GPUs, or all of them when `selection` is `None`, in
-/// parallel; each runs its own self-test. A GPU the user named must work.
-/// When using all GPUs, one that fails is skipped and reported in the second
-/// return value, as long as at least one works.
-pub fn open_gpus(selection: Option<&[usize]>) -> Result<(Vec<Gpu>, Vec<String>), String> {
+/// parallel, to search for `key_type` keys; each runs its own self-test. A
+/// GPU the user named must work. When using all GPUs, one that fails is
+/// skipped and reported in the second return value, as long as at least one
+/// works.
+pub fn open_gpus(
+    selection: Option<&[usize]>,
+    key_type: KeyType,
+) -> Result<(Vec<Gpu>, Vec<String>), String> {
     let ordinals: Vec<usize> = match selection {
         Some(list) => list.to_vec(),
         None => (0..device_count()?).collect(),
@@ -55,7 +53,7 @@ pub fn open_gpus(selection: Option<&[usize]>) -> Result<(Vec<Gpu>, Vec<String>),
     let opened: Vec<(usize, Result<Gpu, String>)> = std::thread::scope(|scope| {
         let handles: Vec<_> = ordinals
             .iter()
-            .map(|&ordinal| (ordinal, scope.spawn(move || Gpu::open(ordinal))))
+            .map(|&ordinal| (ordinal, scope.spawn(move || Gpu::open(ordinal, key_type))))
             .collect();
         handles
             .into_iter()
@@ -129,6 +127,20 @@ impl Gpu {
         Ok(())
     }
 
+    /// Fails unless this GPU was opened, and so self-tested and sized, for
+    /// `key_type` keys.
+    fn require(&self, key_type: KeyType) -> Result<(), String> {
+        if self.key_type() == key_type {
+            return Ok(());
+        }
+        Err(format!(
+            "GPU {} was opened for {} keys, not {} keys",
+            self.ordinal(),
+            self.key_type().name(),
+            key_type.name()
+        ))
+    }
+
     /// Searches for an Ed25519 key until a verified match is found or `stop`
     /// is set.
     pub fn search(
@@ -137,6 +149,7 @@ impl Gpu {
         total: &AtomicU64,
         stop: &AtomicBool,
     ) -> Result<Option<SigningKey>, String> {
+        self.require(KeyType::Ed25519)?;
         let mut session = self.search_session()?;
         let outcome = search_loop(self.keys_per_launch(), total, stop, |key, nonce| {
             let words = Zeroizing::new(param_words(key, nonce, Some(matcher)));
@@ -197,20 +210,6 @@ fn finish_search<K>(
         (Ok(key), Ok(())) => Ok(key),
         (Ok(_), Err(e)) => Err(format!("clearing GPU memory: {e}")),
         (Err(e), _) => Err(e),
-    }
-}
-
-/// The Metal backend has no kernel for ssh-mldsa44-ed25519 keys yet; callers
-/// check [`SEARCHES_MLDSA`] and search on the CPU instead.
-#[cfg(target_os = "macos")]
-impl Gpu {
-    pub fn search_mldsa(
-        &self,
-        _matcher: &Matcher,
-        _total: &AtomicU64,
-        _stop: &AtomicBool,
-    ) -> Result<Option<crate::mldsa::CompositeKey>, String> {
-        Err("this GPU cannot search for ssh-mldsa44-ed25519 keys".into())
     }
 }
 
@@ -327,19 +326,30 @@ pub(super) mod tests {
     const KEYS_PER_GROUP: usize =
         backend::KEYS_PER_THREAD as usize * backend::THREADS_PER_GROUP as usize;
 
-    /// The GPU under test. Without a GPU the tests pass trivially, unless
-    /// REQUIRE_GPU=1 is set. A GPU that exists but does not open, for
-    /// example because its kernel does not compile or its self-test fails,
-    /// always fails the test.
+    /// GPU 0, opened for Ed25519 keys. Without a GPU the tests pass
+    /// trivially, unless REQUIRE_GPU=1 is set. A GPU that exists but does not
+    /// open, for example because its kernel does not compile or its self-test
+    /// fails, always fails the test.
     pub(in crate::gpu) fn gpu() -> Option<&'static Gpu> {
         static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
-        GPU.get_or_init(|| {
-            if !gpu_present() {
-                return None;
-            }
-            Some(Gpu::open(0).unwrap_or_else(|e| panic!("GPU 0 exists but does not work: {e}")))
-        })
-        .as_ref()
+        GPU.get_or_init(|| open_for_tests(KeyType::Ed25519))
+            .as_ref()
+    }
+
+    /// GPU 0, opened for ssh-mldsa44-ed25519 keys, on the same terms.
+    pub(in crate::gpu) fn mldsa_gpu() -> Option<&'static Gpu> {
+        static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
+        GPU.get_or_init(|| open_for_tests(KeyType::Mldsa44Ed25519))
+            .as_ref()
+    }
+
+    fn open_for_tests(key_type: KeyType) -> Option<Gpu> {
+        if !gpu_present() {
+            return None;
+        }
+        let gpu = Gpu::open(0, key_type)
+            .unwrap_or_else(|e| panic!("GPU 0 exists but does not work: {e}"));
+        Some(gpu)
     }
 
     /// Whether the machine has a GPU to test. Panics when it has none and
@@ -435,8 +445,18 @@ pub(super) mod tests {
         source[start..end]
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|token| token.starts_with("0x"))
-            .map(|token| token.trim_end_matches(['U', 'L']).to_owned())
+            .map(|token| token.trim_end_matches(['U', 'L', 'u', 'l']).to_owned())
             .collect()
+    }
+
+    /// The even bits and the odd bits of a 64-bit Keccak lane.
+    fn interleave(lane: u64) -> (u32, u32) {
+        let (mut even, mut odd) = (0u32, 0u32);
+        for i in 0..32 {
+            even |= ((lane >> (2 * i)) as u32 & 1) << i;
+            odd |= ((lane >> (2 * i + 1)) as u32 & 1) << i;
+        }
+        (even, odd)
     }
 
     #[test]
@@ -446,7 +466,29 @@ pub(super) mod tests {
             assert!(!cuda.is_empty(), "{marker}");
             assert_eq!(cuda, hex_literals_after(METAL_KERNEL, marker), "{marker}");
         }
-        for name in ["KEYS_PER_THREAD", "PARAM_WORDS", "SEARCHABLE", "MAX_NEEDLE"] {
+        // Metal keeps the Keccak round constants bit-interleaved: the even
+        // bits of each constant, then its odd bits.
+        let interleaved: Vec<String> = hex_literals_after(CUDA_KERNEL, "KECCAK_RC[24] =")
+            .iter()
+            .flat_map(|hex| {
+                let (even, odd) = interleave(u64::from_str_radix(&hex[2..], 16).unwrap());
+                [format!("0x{even:08x}"), format!("0x{odd:08x}")]
+            })
+            .collect();
+        assert_eq!(interleaved.len(), 48);
+        assert_eq!(
+            interleaved,
+            hex_literals_after(METAL_KERNEL, "KECCAK_RC_INTERLEAVED[24] =")
+        );
+        for name in [
+            "KEYS_PER_THREAD",
+            "PARAM_WORDS",
+            "SEARCHABLE",
+            "MAX_NEEDLE",
+            "MLDSA_SEARCHABLE",
+            "MLDSA_PARAM_WORDS",
+            "MLDSA_MASK_OFFSET",
+        ] {
             assert_eq!(
                 define(CUDA_KERNEL, name),
                 define(METAL_KERNEL, name),

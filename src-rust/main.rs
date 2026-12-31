@@ -158,8 +158,8 @@ enum Engine {
 }
 
 #[cfg(feature = "gpu")]
-fn open_gpus(selection: Option<&[usize]>) -> Result<Engine, String> {
-    let (gpus, skipped) = gpu::open_gpus(selection)?;
+fn open_gpus(selection: Option<&[usize]>, key_type: KeyType) -> Result<Engine, String> {
+    let (gpus, skipped) = gpu::open_gpus(selection, key_type)?;
     for reason in skipped {
         eprintln!("Skipping {reason}");
     }
@@ -175,30 +175,19 @@ fn select_engine(
     if gpus.is_some() && device == "cpu" {
         return Err("--gpus cannot be combined with --device cpu".into());
     }
-    // Not every GPU backend can search for every key type; the CPU can.
-    #[cfg(feature = "gpu")]
-    if key_type == KeyType::Mldsa44Ed25519 && !gpu::SEARCHES_MLDSA {
-        if device == "gpu" || gpus.is_some() {
-            return Err(format!(
-                "this build cannot search for {} keys on the GPU; leave out --device gpu and --gpus to search on the CPU",
-                key_type.name()
-            ));
-        }
-        return Ok(Engine::Cpu(threads));
-    }
     #[cfg(not(feature = "gpu"))]
     let _ = key_type;
     match device {
         "cpu" => Ok(Engine::Cpu(threads)),
         #[cfg(feature = "gpu")]
-        "gpu" => open_gpus(gpus),
+        "gpu" => open_gpus(gpus, key_type),
         #[cfg(not(feature = "gpu"))]
         "gpu" => {
             Err("this build has no GPU support (it was built without the \"gpu\" feature)".into())
         }
         _ => {
             #[cfg(feature = "gpu")]
-            match open_gpus(gpus) {
+            match open_gpus(gpus, key_type) {
                 Ok(engine) => return Ok(engine),
                 Err(e) => eprintln!("GPU not used: {e}. Searching on the CPU."),
             }
@@ -753,8 +742,9 @@ mod tests {
         if !gpu::tests::gpu_present() {
             return;
         }
-        let (mut gpus, _) = gpu::open_gpus(Some(&[0])).expect("GPU 0 exists but does not work");
-        gpus.push(gpu::Gpu::open(0).unwrap());
+        let (mut gpus, _) =
+            gpu::open_gpus(Some(&[0]), KeyType::Ed25519).expect("GPU 0 exists but does not work");
+        gpus.push(gpu::Gpu::open(0, KeyType::Ed25519).unwrap());
         let matcher = Matcher::new("Yeg", false).unwrap();
         let total = AtomicU64::new(0);
         let stop = AtomicBool::new(false);
@@ -772,7 +762,7 @@ mod tests {
         if gpu::device_count().is_err() {
             return;
         }
-        let err = gpu::open_gpus(Some(&[99])).err().unwrap();
+        let err = gpu::open_gpus(Some(&[99]), KeyType::Ed25519).err().unwrap();
         assert!(err.starts_with("GPU 99: there is no GPU 99"), "{err}");
     }
 

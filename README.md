@@ -4,7 +4,7 @@ A high-performance SSH key generator that searches for keys containing a specifi
 
 ## What It Does
 
-The tool generates key pairs until it finds one whose public key text contains your target sequence, then writes the pair in OpenSSH format. Both implementations use every CPU thread. The Rust version uses the GPU instead when one is available: NVIDIA GPUs through CUDA on Linux and Windows, and Apple GPUs through Metal on macOS. The Metal search covers Ed25519 keys only; post-quantum keys are searched for on an NVIDIA GPU or on the CPU.
+The tool generates key pairs until it finds one whose public key text contains your target sequence, then writes the pair in OpenSSH format. Both implementations use every CPU thread. The Rust version uses the GPU instead when one is available: NVIDIA GPUs through CUDA on Linux and Windows, and Apple GPUs through Metal on macOS.
 
 ## Key Types
 
@@ -51,23 +51,25 @@ Almost all of the time goes into one elliptic-curve multiplication per candidate
 
 ### Post-quantum keys (`-t mldsa44-ed25519`)
 
-Measured on the Ryzen 9 9950X3D and RTX 5090 machine only (portable builds); the four-card workstation has not been measured for this key type. On a Mac these keys are searched for on the CPU.
+Measured on the Ryzen 9 9950X3D and RTX 5090 machine (portable builds) and on the M5 Max MacBook Pro; the four-card workstation has not been measured for this key type. The M5 Max GPU rate is the average over one minute: it starts near 540 million and settles near 430 million as the laptop gets hot.
 
 | Implementation | Keys per second | Compared with Ed25519 |
 |---|---|---|
 | 🦀 Rust on the GPU (RTX 5090, 600 W) | ~5,500,000,000 | 21 times faster |
+| 🦀 Rust on the GPU (M5 Max, 40 cores) | ~450,000,000 | 14 times faster |
 | 🦀 Rust on the CPU | ~69,000,000 | 38 times faster |
+| 🦀 Rust on the CPU (M5 Max, 18 threads) | ~10,000,000 | 6 times faster |
 | 🐹 Go | ~67,000,000 | 35 times faster |
 
 Average time to find a case-sensitive target:
 
-| Target length | RTX 5090 | CPU (Rust, 32 threads) |
-|---|---|---|
-| 6 characters | under a second | ~27 seconds |
-| 7 characters | ~22 seconds | ~30 minutes |
-| 8 characters | ~24 minutes | ~32 hours |
-| 9 characters | ~27 hours | ~89 days |
-| 10 characters | ~73 days | ~16 years |
+| Target length | RTX 5090 | M5 Max | CPU (Rust, 32 threads) |
+|---|---|---|---|
+| 6 characters | under a second | ~4 seconds | ~27 seconds |
+| 7 characters | ~22 seconds | ~4.5 minutes | ~30 minutes |
+| 8 characters | ~24 minutes | ~5 hours | ~32 hours |
+| 9 characters | ~27 hours | ~14 days | ~89 days |
+| 10 characters | ~73 days | ~2.5 years | ~16 years |
 
 The search is this much faster because a candidate costs one Keccak permutation (the hash that gives the first 32 bytes of the ML-DSA public key) instead of an elliptic-curve multiplication. The full ML-DSA key is generated only once, for the seed that matched.
 
@@ -104,7 +106,7 @@ winget install --id GoLang.Go --exact
 
 ### GPU search on macOS (optional)
 - A Mac with Apple silicon. The Metal code was tested on an M5 Max with macOS 27.
-- About 1.7 GB of free memory while the search runs: about 820 MB for the precomputed table, and about as much again that macOS reserves as scratch space for the GPU threads. This memory stays in RAM until the search ends.
+- Free memory while the search runs: about 1.7 GB for Ed25519 keys (about 820 MB for the precomputed table, and about as much again that macOS reserves as scratch space for the GPU threads), and about 0.2 GB for post-quantum keys, whose search needs no table. This memory stays in RAM until the search ends.
 - Nothing else: Xcode is **not** needed to build or run. The GPU code ships as source inside the binary, and macOS compiles it when the tool opens the GPU. The first run after a new build takes a few seconds longer for this compilation. macOS keeps the result for later runs.
 
 Without a usable GPU the tool searches on the CPU automatically. With several GPUs it uses all of them; each card runs its own search on independent random seeds, so speed scales with the number of cards.
@@ -148,7 +150,7 @@ cargo build --release --no-default-features --manifest-path src-rust\Cargo.toml 
 ```
 
 ### Tests
-GPU tests are skipped when no GPU is present; setting `REQUIRE_GPU=1` makes a missing GPU a failure instead. The soak tests check about 33 million GPU-derived Ed25519 keys against `ed25519-dalek` and, on an NVIDIA GPU, about 67 million GPU-derived ML-DSA public seeds against the CPU. They take about half a minute on an RTX 5090 and about 20 seconds on an M5 Max.
+GPU tests are skipped when no GPU is present; setting `REQUIRE_GPU=1` makes a missing GPU a failure instead. The soak tests check about 33 million GPU-derived Ed25519 keys against `ed25519-dalek` and about 67 million GPU-derived ML-DSA public seeds against the CPU. They take about half a minute on an RTX 5090 and about 25 seconds on an M5 Max.
 
 The tests for `ssh-mldsa44-ed25519` keys use key files written by OpenSSH itself (`testdata/openssh`): from the seeds in those files both implementations must derive the same public keys and fingerprints and write the same private key files, byte for byte, with and without a passphrase.
 
@@ -175,7 +177,7 @@ powershell -ExecutionPolicy Bypass -File src-rust\gpu\build-ptx.ps1
 ```
 A unit test fails if the PTX was not regenerated after a change to the kernel. The curve, SHA-512 and Keccak constants in the kernel come from `src-rust/gpu/consts.py`, which checks them against Python's `hashlib` and the RFC 8032 base point.
 
-The Metal kernel for macOS is `src-rust/gpu/vanity.metal`. macOS compiles it when the tool starts, so there is nothing to regenerate. It follows `vanity.cu` step by step, apart from the larger table, and uses the same constants, parameter layout and result layout. A change to one kernel usually needs the same change in the other. To compare launch sizes on a Mac, run `cargo test --release tuning -- --ignored --nocapture` in `src-rust`.
+The Metal kernel for macOS is `src-rust/gpu/vanity.metal`. macOS compiles it when the tool starts, so there is nothing to regenerate. It follows `vanity.cu` step by step, with two exceptions: the larger table for Ed25519 keys, and Keccak lanes stored as two 32-bit halves (bit-interleaved), because Apple GPUs have 32-bit integer units. It uses the same constants, parameter layouts and result layouts, and a unit test checks that the two kernels agree. A change to one kernel usually needs the same change in the other. To compare launch sizes on a Mac, run `cargo test --release tuning -- --ignored --nocapture --test-threads=1` in `src-rust`. The last option runs one tuning test at a time; together they share the GPU and measure each other.
 
 ## Usage
 
@@ -259,7 +261,7 @@ Every key is an independent try, so the expected time *remaining* never shrinks 
 - **File permissions:** the private key is created readable by the current user only, atomically at creation. On Linux and macOS that is mode 600; on Windows it is an access list limited to the current user, SYSTEM and Administrators, with inheritance from the folder turned off.
 - **Passphrase:** with `-p` the private key is encrypted the way `ssh-keygen` does it (bcrypt KDF, AES-256-CTR). Without it the key is stored unencrypted and the tool says so. When stdin is not a terminal, the passphrase is read as one line from stdin; a leading byte-order mark, which Windows PowerShell 5.1 adds to piped text, is ignored. Windows PowerShell 5.1 can also replace non-ASCII characters in piped text with `?`, so on Windows prefer the interactive prompt or an ASCII passphrase.
 - **GPU randomness:** on the GPU, seeds are ChaCha20 keystream under a fresh 256-bit key drawn from the operating system's CSPRNG for every kernel launch (the same construction operating systems use for their own random generators), so no seed is ever produced twice.
-- **GPU results are re-checked on the CPU:** the GPU only reports which ChaCha20 block matched. The tool recomputes that seed with the audited `chacha20` crate, derives the key with `ed25519-dalek` (or `ml-dsa` for a post-quantum key) and re-tests the pattern; a key that fails any of these is never saved. Before searching, a self-test compares the GPU with the CPU on the RFC 8032 test key, random seeds, ChaCha20 output and a full batch of each search kernel, and the GPU is not used if anything differs.
+- **GPU results are re-checked on the CPU:** the GPU only reports which ChaCha20 block matched. The tool recomputes that seed with the audited `chacha20` crate, derives the key with `ed25519-dalek` (or `ml-dsa` for a post-quantum key) and re-tests the pattern; a key that fails any of these is never saved. Before searching, a self-test compares the GPU with the CPU, and the GPU is not used if anything differs. For Ed25519 keys it checks the RFC 8032 test key, random seeds, ChaCha20 output and a full batch of the search kernel; for post-quantum keys, a full batch of their search kernel, which also checks the ChaCha20 output.
 - **GPU side channels:** in an Ed25519 search the GPU's table lookups depend on secret key bytes, so unlike the CPU path they are not constant-time. That only matters if an attacker can run code on the same GPU while you search; use `--device cpu` if that is a concern. On a Mac, the GPU shares its memory and last-level cache with the CPU, so this also applies to programs that run on the CPU at the same time. The search for post-quantum keys has no such lookups. The ChaCha20 key is wiped from GPU memory after the search, but per-thread scratch memory on the GPU is not.
 - **A vanity pattern is not authentication.** Anyone can generate another key with the same pattern at the same cost, so always verify the full fingerprint.
 

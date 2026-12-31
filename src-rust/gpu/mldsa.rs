@@ -46,10 +46,11 @@ impl Gpu {
         total: &AtomicU64,
         stop: &AtomicBool,
     ) -> Result<Option<CompositeKey>, String> {
+        self.require(KeyType::Mldsa44Ed25519)?;
         let blocks = self.mldsa_blocks_per_thread();
         let mut session = self.mldsa_session()?;
         let outcome = search_loop(self.mldsa_keys_per_launch(), total, stop, |key, nonce| {
-            session.launch_mldsa(&param_words(key, nonce, matcher, blocks))
+            session.launch(&param_words(key, nonce, matcher, blocks))
         })
         .and_then(|found| match found {
             Some((key, nonce, found)) => verify(matcher, &key, &nonce, &found).map(Some),
@@ -89,9 +90,16 @@ fn verify(
     keys::finish(matcher, &seed)
 }
 
+/// The most ChaCha20 blocks per thread that `threads` threads can use in one
+/// launch. Thread t uses blocks t * n to (t + 1) * n - 1, and the block counter
+/// has 32 bits, so a larger n would wrap the counter and reuse seeds.
+pub(super) fn max_blocks_per_thread(threads: u64) -> u32 {
+    (u32::MAX as u64 / threads.max(1)) as u32
+}
+
 /// Parameter block of the ML-DSA kernels; the layout is documented in
 /// vanity.cu.
-fn param_words(
+pub(super) fn param_words(
     key: &[u8; 32],
     nonce: &[u8; 12],
     matcher: &Matcher,
@@ -138,7 +146,7 @@ mod tests {
     use super::*;
     use crate::gpu::backend::THREADS_PER_GROUP;
     use crate::gpu::launch_nonce;
-    use crate::gpu::tests::{gpu, kernel_define, par_check};
+    use crate::gpu::tests::{kernel_define, mldsa_gpu as gpu, par_check};
     use crate::search::MLDSA_SEARCHABLE_LEN;
     use base64ct::{Base64, Encoding};
     use std::sync::atomic::Ordering;
@@ -162,6 +170,12 @@ mod tests {
             MLDSA_MASK_OFFSET + 2 * MLDSA_SEARCHABLE_LEN,
             MLDSA_PARAM_WORDS
         );
+    }
+
+    /// Threadgroups for `seeds` seeds at `blocks` ChaCha20 blocks per thread,
+    /// so that a test checks the same number of seeds on every backend.
+    fn groups_for(seeds: u32, blocks: u32) -> u32 {
+        seeds / (THREADS_PER_GROUP * blocks * 2)
     }
 
     fn mldsa_matcher(target: &str, case_insensitive: bool) -> Matcher {
@@ -217,7 +231,7 @@ mod tests {
             ("abcd", true),
         ] {
             let matcher = mldsa_matcher(target, fold);
-            let (rhos, hits) = check_kernel(&matcher, &key, 32, 8);
+            let (rhos, hits) = check_kernel(&matcher, &key, groups_for(1 << 16, 8), 8);
             if !rhos.is_empty() && target.len() <= 3 {
                 assert!(hits > 0 && hits < rhos.len(), "{target}: {hits} hits");
             }
@@ -241,7 +255,8 @@ mod tests {
     fn kernel_finds_long_targets_at_every_position() {
         let mut key = [0u8; 32];
         OsRng.fill_bytes(&mut key);
-        let (rhos, _) = check_kernel(&mldsa_matcher("A", false), &key, 4, 2);
+        let groups = groups_for(1 << 11, 2);
+        let (rhos, _) = check_kernel(&mldsa_matcher("A", false), &key, groups, 2);
         if rhos.is_empty() {
             return;
         }
@@ -261,7 +276,7 @@ mod tests {
                 assert!(matcher.matches_rho(&rhos[index]));
                 // check_kernel compares every decision with the CPU, so this
                 // also proves the kernel found key `index`.
-                let (_, hits) = check_kernel(&matcher, &key, 4, 2);
+                let (_, hits) = check_kernel(&matcher, &key, groups, 2);
                 assert!(hits >= 1, "{target}");
             }
         }
@@ -294,6 +309,51 @@ mod tests {
             .search_mldsa(&matcher, &AtomicU64::new(0), &stop)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn block_counter_cannot_wrap() {
+        for threads in [1u64, 64, 1 << 17, 1 << 22, 3_000_017, u32::MAX as u64] {
+            let max = max_blocks_per_thread(threads) as u64;
+            assert!(max >= 1, "{threads}");
+            assert!(threads * max <= u32::MAX as u64, "{threads}");
+            assert!(threads * (max + 1) > u32::MAX as u64, "{threads}");
+        }
+    }
+
+    /// The result words of the search kernel (block, which seed of the block,
+    /// rho), checked as a real search checks them, until a match from each
+    /// seed of a block has verified. The dump kernel used by the other tests
+    /// does not write these words.
+    #[test]
+    fn search_kernel_reports_matches_that_verify() {
+        let Some(gpu) = gpu() else { return };
+        // A four-letter target matches about once in a launch of one
+        // ChaCha20 block per thread. A more common one matches many times,
+        // and then the first match claimed is nearly always the first seed of
+        // its block, because each thread tries that seed first.
+        let matcher = mldsa_matcher("aB9z", false);
+        let mut seen = [false; 2];
+        for launch in 0..2000 {
+            let mut key = [0u8; 32];
+            OsRng.fill_bytes(&mut key);
+            let nonce = launch_nonce(launch);
+            // A fresh session for each launch, as in a search: the found flag
+            // stays set after a match.
+            let mut session = gpu.mldsa_session().unwrap();
+            let found = session
+                .launch(&param_words(&key, &nonce, &matcher, 1))
+                .unwrap();
+            if found[0] == 0 {
+                continue;
+            }
+            verify(&matcher, &key, &nonce, &found).unwrap();
+            seen[found[2] as usize] = true;
+            if seen == [true, true] {
+                return;
+            }
+        }
+        panic!("2000 launches did not report a match from both seeds of a block");
     }
 
     #[test]
@@ -347,7 +407,9 @@ mod tests {
             let mut key = [0u8; 32];
             OsRng.fill_bytes(&mut key);
             let matcher = mldsa_matcher(if round % 2 == 0 { "qr" } else { "Q" }, round % 4 < 2);
-            total += check_kernel(&matcher, &key, 512, 32).0.len();
+            total += check_kernel(&matcher, &key, groups_for(1 << 22, 32), 32)
+                .0
+                .len();
         }
         eprintln!("checked {total} GPU-derived public seeds against the CPU");
         assert!(total >= 64_000_000);

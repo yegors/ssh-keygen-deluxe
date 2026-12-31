@@ -158,9 +158,9 @@ impl Matcher {
         self.key_type
     }
 
-    /// Acceptable base64 digits for each target character, as bit masks. Only
-    /// the CUDA kernel for ssh-mldsa44-ed25519 keys reads them.
-    #[cfg_attr(any(not(feature = "gpu"), target_os = "macos"), allow(dead_code))]
+    /// Acceptable base64 digits for each target character, as bit masks. The
+    /// GPU kernels for ssh-mldsa44-ed25519 keys read them.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub fn masks(&self) -> &[u64] {
         &self.masks
     }
