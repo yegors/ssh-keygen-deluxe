@@ -1136,7 +1136,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b86f5297f0f04d08cabaa0f6bff7cb6aec4d9c3b49d87990d63da9d9156a8c3"
 dependencies = [
  "bcrypt-pbkdf",
- "ed25519-dalek",
  "p256",
  "p384",
  "p521",
@@ -1153,7 +1152,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-keygen"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64ct",
  "chacha20",
@@ -1167,6 +1166,7 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
+ "p384",
  "rpassword",
  "sha2",
  "ssh-key",

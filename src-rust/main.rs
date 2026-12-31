@@ -5,12 +5,7 @@ mod mldsa;
 mod search;
 
 use clap::{Arg, ArgAction, Command};
-use ed25519_dalek::SigningKey;
 use search::{KeyType, Matcher};
-use ssh_key::private::{Ed25519Keypair, Ed25519PrivateKey};
-use ssh_key::public::Ed25519PublicKey;
-use ssh_key::rand_core::OsRng;
-use ssh_key::{HashAlg, LineEnding, PrivateKey};
 use std::error::Error;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
@@ -66,9 +61,9 @@ fn parse_args() -> Options {
                 .short('t')
                 .long("type")
                 .value_name("TYPE")
-                .help("Key type; mldsa44-ed25519 is the post-quantum hybrid of OpenSSH 10.6")
-                .value_parser(KeyType::NAMES)
-                .default_value(KeyType::Ed25519.name()),
+                .help("Key type: mldsa87-p384 (OpenSSH 10.7+) or mldsa44-ed25519 (OpenSSH 10.6+); both are post-quantum hybrids")
+                .value_parser(KeyType::parse)
+                .default_value(KeyType::DEFAULT.name()),
         )
         .arg(
             Arg::new("ci")
@@ -81,7 +76,7 @@ fn parse_args() -> Options {
                 .short('o')
                 .long("output")
                 .value_name("PATH")
-                .help("Private key file; the public key goes to PATH.pub [default: id_ed25519 or id_mldsa44_ed25519]"),
+                .help("Private key file; the public key goes to PATH.pub [default: id_mldsa87_p384 or id_mldsa44_ed25519]"),
         )
         .arg(
             Arg::new("force")
@@ -129,8 +124,7 @@ fn parse_args() -> Options {
         )
         .get_matches();
 
-    let key_type = KeyType::parse(matches.get_one::<String>("type").unwrap())
-        .expect("clap only accepts known key types");
+    let key_type = *matches.get_one::<KeyType>("type").unwrap();
     Options {
         key_type,
         target: matches.get_one::<String>("target").unwrap().clone(),
@@ -377,64 +371,28 @@ fn display_progress(total: &AtomicU64, stop: &AtomicBool, expected_attempts: f64
     }
 }
 
-/// A key that a search found.
-enum FoundKey {
-    Ed25519(SigningKey),
-    Mldsa44Ed25519(mldsa::CompositeKey),
-}
-
 pub(crate) struct EncodedKeyPair {
     pub(crate) private_pem: Zeroizing<String>,
     pub(crate) public_line: String,
     pub(crate) fingerprint: String,
 }
 
-/// Converts the key to OpenSSH's file formats, encrypting the private key if
-/// a passphrase was given (bcrypt-pbkdf + AES-256-CTR, as ssh-keygen does).
-fn encode_key_pair(key: &SigningKey, passphrase: Option<&str>) -> ssh_key::Result<EncodedKeyPair> {
-    let keypair = Ed25519Keypair {
-        public: Ed25519PublicKey(key.verifying_key().to_bytes()),
-        private: Ed25519PrivateKey::from_bytes(&key.to_bytes()),
-    };
-    let private = PrivateKey::new(keypair.into(), "")?;
-    let public = private.public_key();
-    let mut public_line = public.to_openssh()?;
-    public_line.push('\n');
-    let fingerprint = public.fingerprint(HashAlg::Sha256).to_string();
-
-    let private_pem = match passphrase {
-        Some(passphrase) => private
-            .encrypt(&mut OsRng, passphrase)?
-            .to_openssh(LineEnding::LF)?,
-        None => private.to_openssh(LineEnding::LF)?,
-    };
-    Ok(EncodedKeyPair {
-        private_pem,
-        public_line,
-        fingerprint,
-    })
-}
-
-/// The public key as shown on screen. An ssh-mldsa44-ed25519 key is 1828
-/// characters long, so only its start, where the target is, is printed.
+/// The public key as shown on screen. A key is thousands of characters long,
+/// so only its start, where the target is, is printed.
 fn public_key_summary(
     key_type: KeyType,
     public_line: &str,
     public_path: &std::path::Path,
 ) -> String {
     let line = public_line.trim();
-    match key_type {
-        KeyType::Ed25519 => line.to_owned(),
-        KeyType::Mldsa44Ed25519 => {
-            let shown = mldsa::KEY_TYPE_NAME.len() + 1 + 36 + search::MLDSA_SEARCHABLE_LEN;
-            format!(
-                "{}... ({} more characters; the whole key is in {})",
-                &line[..shown],
-                line.len() - shown,
-                public_path.display()
-            )
-        }
-    }
+    let shown =
+        key_type.ssh_name().len() + 1 + key_type.fixed_header().len() + search::SEARCHABLE_LEN;
+    format!(
+        "{}... ({} more characters; the whole key is in {})",
+        &line[..shown],
+        line.len() - shown,
+        public_path.display()
+    )
 }
 
 fn public_path_for(private: &std::path::Path) -> PathBuf {
@@ -449,7 +407,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err("threads must be at least 1".into());
     }
     let key_type = options.key_type;
-    let matcher = Matcher::for_key(key_type, &options.target, options.case_insensitive)?;
+    let matcher = Matcher::new(key_type, &options.target, options.case_insensitive)?;
 
     let mut private_path = options.output.clone();
     let mut public_path = public_path_for(&private_path);
@@ -507,29 +465,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         let expected = matcher.expected_attempts();
         let total = &total;
         let progress = scope.spawn(move || display_progress(total, stop, expected));
-        let outcome = match (&engine, key_type) {
-            (Engine::Cpu(threads), KeyType::Ed25519) => {
-                run_workers(&vec![(); *threads], stop, |_| {
-                    search::search(&matcher, total, stop)
-                })
-                .map(|key| key.map(FoundKey::Ed25519))
-            }
-            (Engine::Cpu(threads), KeyType::Mldsa44Ed25519) => {
-                run_workers(&vec![(); *threads], stop, |_| {
-                    mldsa::search(&matcher, total, stop)
-                })
-                .map(|key| key.map(FoundKey::Mldsa44Ed25519))
-            }
+        let outcome = match &engine {
+            Engine::Cpu(threads) => run_workers(&vec![(); *threads], stop, |_| {
+                mldsa::search(&matcher, total, stop)
+            }),
             #[cfg(feature = "gpu")]
-            (Engine::Gpu(gpus), KeyType::Ed25519) => {
-                run_workers(gpus, stop, |gpu| gpu.search(&matcher, total, stop))
-                    .map(|key| key.map(FoundKey::Ed25519))
-            }
-            #[cfg(feature = "gpu")]
-            (Engine::Gpu(gpus), KeyType::Mldsa44Ed25519) => {
-                run_workers(gpus, stop, |gpu| gpu.search_mldsa(&matcher, total, stop))
-                    .map(|key| key.map(FoundKey::Mldsa44Ed25519))
-            }
+            Engine::Gpu(gpus) => run_workers(gpus, stop, |gpu| gpu.search(&matcher, total, stop)),
         };
         stop.store(true, Ordering::Relaxed);
         let _ = progress.join();
@@ -543,10 +484,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
 
     let passphrase_text = passphrase.as_ref().map(|p| p.as_str());
-    let encoded = match &key {
-        FoundKey::Ed25519(key) => encode_key_pair(key, passphrase_text)?,
-        FoundKey::Mldsa44Ed25519(key) => key.encode(passphrase_text)?,
-    };
+    let encoded = key.encode(passphrase_text)?;
     println!("\nMatch found after {attempts} attempts!");
 
     if let Err(e) = keyfile::save_key_pair(
@@ -584,7 +522,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     );
     println!(
         "Public key: {}",
-        public_key_summary(key_type, &encoded.public_line, &public_path)
+        public_key_summary(key.key_type(), &encoded.public_line, &public_path)
     );
     println!("Fingerprint: {}", encoded.fingerprint);
     if passphrase.is_none() {
@@ -593,11 +531,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             private_path.display()
         );
     }
-    if key_type == KeyType::Mldsa44Ed25519 {
-        println!(
-            "Note: this key type needs OpenSSH 10.6 or newer on both the client and the server."
-        );
-    }
+    println!(
+        "Note: this key type needs OpenSSH {} or newer on both the client and the server.",
+        key_type.min_openssh()
+    );
     Ok(())
 }
 
@@ -618,45 +555,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ssh_key::rand_core::RngCore;
 
-    fn random_key() -> SigningKey {
-        let mut seed = [0u8; 32];
-        OsRng.fill_bytes(&mut seed);
-        SigningKey::from_bytes(&seed)
-    }
-
+    /// A key is thousands of characters long; the screen shows its start, up
+    /// to the end of the searched characters.
     #[test]
-    fn unencrypted_key_round_trips() {
-        let key = random_key();
-        let encoded = encode_key_pair(&key, None).unwrap();
-        assert!(encoded.public_line.ends_with('\n'));
-        assert!(encoded
-            .public_line
-            .starts_with("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI"));
-        assert!(encoded.fingerprint.starts_with("SHA256:"));
-
-        let parsed = PrivateKey::from_openssh(encoded.private_pem.as_str()).unwrap();
-        assert!(!parsed.is_encrypted());
-        let pair = parsed.key_data().ed25519().unwrap();
-        assert_eq!(pair.private.to_bytes(), key.to_bytes());
-        assert_eq!(pair.public.0, key.verifying_key().to_bytes());
-    }
-
-    #[test]
-    fn encrypted_key_needs_the_passphrase() {
-        let key = random_key();
-        let encoded = encode_key_pair(&key, Some("correct horse")).unwrap();
-
-        let parsed = PrivateKey::from_openssh(encoded.private_pem.as_str()).unwrap();
-        assert!(parsed.is_encrypted());
-        assert!(parsed.key_data().ed25519().is_none());
-        assert!(parsed.decrypt("wrong").is_err());
-        let decrypted = parsed.decrypt("correct horse").unwrap();
-        assert_eq!(
-            decrypted.key_data().ed25519().unwrap().private.to_bytes(),
-            key.to_bytes()
-        );
+    fn public_key_summary_ends_after_the_searched_part() {
+        for key_type in KeyType::ALL {
+            let key = mldsa::tests::random_key(key_type);
+            let line = key.public_line();
+            let summary = public_key_summary(key_type, &line, std::path::Path::new("key.pub"));
+            let (shown, rest) = summary.split_once("... (").unwrap();
+            assert!(line.starts_with(shown));
+            assert!(shown.ends_with(mldsa::tests::searched_text(key_type, &line)));
+            let hidden = line.trim().len() - shown.len();
+            assert_eq!(
+                rest,
+                format!("{hidden} more characters; the whole key is in key.pub)")
+            );
+        }
     }
 
     #[test]
@@ -714,7 +630,7 @@ mod tests {
             while !stop.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(5));
             }
-            Ok(None::<SigningKey>)
+            Ok(None::<u32>)
         });
         assert_eq!(result.err().as_deref(), Some("worker 3 failed"));
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -723,15 +639,14 @@ mod tests {
     #[test]
     fn found_key_wins_over_failure() {
         let stop = AtomicBool::new(false);
-        let key = SigningKey::from_bytes(&[7; 32]);
         let result = run_workers(&[0, 1], &stop, |&i| {
             if i == 0 {
                 Err("worker 0 failed".into())
             } else {
-                Ok(Some(key.clone()))
+                Ok(Some("the key"))
             }
         });
-        assert_eq!(result.unwrap().unwrap().to_bytes(), key.to_bytes());
+        assert_eq!(result, Ok(Some("the key")));
     }
 
     /// Two independent GPU handles on one card exercise the same threaded
@@ -742,18 +657,21 @@ mod tests {
         if !gpu::tests::gpu_present() {
             return;
         }
-        let (mut gpus, _) =
-            gpu::open_gpus(Some(&[0]), KeyType::Ed25519).expect("GPU 0 exists but does not work");
-        gpus.push(gpu::Gpu::open(0, KeyType::Ed25519).unwrap());
-        let matcher = Matcher::new("Yeg", false).unwrap();
-        let total = AtomicU64::new(0);
-        let stop = AtomicBool::new(false);
-        let key = run_workers(&gpus, &stop, |g| g.search(&matcher, &total, &stop))
-            .unwrap()
-            .expect("a key");
-        assert!(matcher.matches(&key.verifying_key().to_bytes()));
-        assert!(stop.load(Ordering::Relaxed));
-        assert!(total.load(Ordering::Relaxed) >= gpus[0].keys_per_launch());
+        for key_type in KeyType::ALL {
+            let (mut gpus, _) =
+                gpu::open_gpus(Some(&[0]), key_type).expect("GPU 0 exists but does not work");
+            gpus.push(gpu::Gpu::open(0, key_type).unwrap());
+            let matcher = Matcher::new(key_type, "Yegor", true).unwrap();
+            let total = AtomicU64::new(0);
+            let stop = AtomicBool::new(false);
+            let key = run_workers(&gpus, &stop, |g| g.search(&matcher, &total, &stop))
+                .unwrap()
+                .expect("a key");
+            assert_eq!(key.key_type(), key_type);
+            assert!(matcher.matches_rho(key.rho()));
+            assert!(stop.load(Ordering::Relaxed));
+            assert!(total.load(Ordering::Relaxed) >= gpus[0].keys_per_launch());
+        }
     }
 
     #[cfg(feature = "gpu")]
@@ -762,7 +680,7 @@ mod tests {
         if gpu::device_count().is_err() {
             return;
         }
-        let err = gpu::open_gpus(Some(&[99]), KeyType::Ed25519).err().unwrap();
+        let err = gpu::open_gpus(Some(&[99]), KeyType::DEFAULT).err().unwrap();
         assert!(err.starts_with("GPU 99: there is no GPU 99"), "{err}");
     }
 
