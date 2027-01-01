@@ -19,6 +19,7 @@ target/
 # SSH Key files
 id_ed25519
 id_ed25519.pub
+id_mldsa87_p384
 id_mldsa44_ed25519
 *.pem
 *.key

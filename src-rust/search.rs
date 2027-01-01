@@ -1,72 +1,109 @@
-//! The key search: draw seeds, derive public keys, test them against the target.
+//! What is searched for: the key types and the test of a candidate against
+//! the target.
 
-use base64ct::{Base64, Encoding};
-use ed25519_dalek::SigningKey;
-use ssh_key::rand_core::{OsRng, RngCore};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use zeroize::Zeroizing;
+// A public key line of either key type is a fixed base64 header followed by
+// the ML-DSA public key. That key starts with its 32 byte public seed "rho",
+// which is a plain hash of the private seed; those 256 bits fill the next 42
+// characters completely. Only these 42 characters are searched: everything
+// after them needs a full ML-DSA key generation, which is far slower than one
+// hash.
+pub const SEARCHABLE_LEN: usize = 42;
 
-/// Number of seeds drawn from the operating system per request.
-const BATCH: usize = 256;
-const SEED_LEN: usize = 32;
-
-// An OpenSSH ed25519 public key blob is 19 fixed header bytes followed by the
-// 32 key bytes. The first 18 header bytes encode to 24 base64 characters that
-// never change; the last header byte (0x20) plus the key encode to 44 more.
-// Of those 44 the first is always 'I', so only the remaining 43 characters
-// depend on the key.
-const ENCODED_LEN: usize = 44;
-pub const SEARCHABLE_LEN: usize = ENCODED_LEN - 1;
-
-// An ssh-mldsa44-ed25519 public key blob is 27 fixed header bytes, the 1312
-// byte ML-DSA-44 public key and the 32 byte Ed25519 public key. The header
-// encodes to 36 base64 characters that never change. The ML-DSA key starts
-// with its 32 byte public seed "rho", which is a plain hash of the private
-// seed; those 256 bits fill the next 42 characters completely. Only these 42
-// characters are searched: everything after them needs a full ML-DSA key
-// generation, which is far slower than one hash.
-pub const MLDSA_SEARCHABLE_LEN: usize = 42;
-
-/// The kind of key to generate.
+/// The kind of key to generate. Both are post-quantum hybrids: an ML-DSA key
+/// and a classical key that must both sign.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyType {
-    Ed25519,
-    /// The post-quantum hybrid of OpenSSH 10.6: ML-DSA-44 plus Ed25519.
+    /// ML-DSA-87 plus ECDSA over NIST P-384, added in OpenSSH 10.7.
+    Mldsa87P384,
+    /// ML-DSA-44 plus Ed25519, added in OpenSSH 10.6.
     Mldsa44Ed25519,
 }
 
 impl KeyType {
-    pub const NAMES: [&'static str; 2] = ["ed25519", "mldsa44-ed25519"];
+    pub const ALL: [Self; 2] = [Self::Mldsa87P384, Self::Mldsa44Ed25519];
+    pub const DEFAULT: Self = Self::Mldsa87P384;
 
     /// Parses the name as given to `ssh-keygen -t`.
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "ed25519" => Some(Self::Ed25519),
-            "mldsa44-ed25519" => Some(Self::Mldsa44Ed25519),
-            _ => None,
+    pub fn parse(name: &str) -> Result<Self, String> {
+        if let Some(key_type) = Self::ALL.into_iter().find(|t| t.name() == name) {
+            return Ok(key_type);
+        }
+        let [newer, older] = Self::ALL;
+        let choices = format!(
+            "{} (OpenSSH {} or newer) or {} (OpenSSH {} or newer)",
+            newer.name(),
+            newer.min_openssh(),
+            older.name(),
+            older.min_openssh()
+        );
+        Err(if name == "ed25519" {
+            format!(
+                "ed25519 keys are no longer generated: 256-bit elliptic curves are being phased out. Use {choices}"
+            )
+        } else {
+            format!("unknown key type {name:?}. Use {choices}")
+        })
+    }
+
+    /// The name as given to `ssh-keygen -t`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Mldsa87P384 => "mldsa87-p384",
+            Self::Mldsa44Ed25519 => "mldsa44-ed25519",
         }
     }
 
-    pub fn name(self) -> &'static str {
+    /// The name inside key files and on public key lines.
+    pub fn ssh_name(self) -> &'static str {
         match self {
-            Self::Ed25519 => Self::NAMES[0],
-            Self::Mldsa44Ed25519 => Self::NAMES[1],
+            Self::Mldsa87P384 => "ssh-mldsa87-p384",
+            Self::Mldsa44Ed25519 => "ssh-mldsa44-ed25519",
         }
     }
 
     /// The private key file name `ssh-keygen` would pick.
     pub fn default_output(self) -> &'static str {
         match self {
-            Self::Ed25519 => "id_ed25519",
+            Self::Mldsa87P384 => "id_mldsa87_p384",
             Self::Mldsa44Ed25519 => "id_mldsa44_ed25519",
         }
     }
 
-    /// How many characters of the public key text are searched.
-    pub fn searchable_len(self) -> usize {
+    /// The first OpenSSH release that accepts keys of this type.
+    pub fn min_openssh(self) -> &'static str {
         match self {
-            Self::Ed25519 => SEARCHABLE_LEN,
-            Self::Mldsa44Ed25519 => MLDSA_SEARCHABLE_LEN,
+            Self::Mldsa87P384 => "10.7",
+            Self::Mldsa44Ed25519 => "10.6",
+        }
+    }
+
+    /// The base64 characters every public key of this type starts with: the
+    /// type name and the length of what follows. The searched characters come
+    /// right after it.
+    pub fn fixed_header(self) -> &'static str {
+        match self {
+            Self::Mldsa87P384 => "AAAAEHNzaC1tbGRzYTg3LXAzODQAAAqF",
+            Self::Mldsa44Ed25519 => "AAAAE3NzaC1tbGRzYTQ0LWVkMjU1MTkAAAVA",
+        }
+    }
+
+    /// Size of the ML-DSA public key in bytes.
+    pub fn mldsa_public_len(self) -> usize {
+        match self {
+            Self::Mldsa87P384 => 2592,
+            Self::Mldsa44Ed25519 => 1312,
+        }
+    }
+
+    /// What follows the 32 byte seed in the SHAKE256 input that yields rho,
+    /// as the low bits of a little-endian Keccak lane: the matrix dimensions
+    /// k and l of the ML-DSA parameter set (FIPS 204, Algorithm 6, line 1),
+    /// then SHAKE's padding byte 0x1f. ML-DSA-87 has k = 8 and l = 7,
+    /// ML-DSA-44 has k = l = 4.
+    pub fn rho_domain(self) -> u32 {
+        match self {
+            Self::Mldsa87P384 => 0x1f_07_08,
+            Self::Mldsa44Ed25519 => 0x1f_04_04,
         }
     }
 }
@@ -87,8 +124,6 @@ fn base64_value(c: u8) -> Option<u32> {
 /// target string.
 #[derive(Debug, Clone)]
 pub struct Matcher {
-    needle: Vec<u8>,
-    fold: bool,
     key_type: KeyType,
     /// One entry per target character: bit `v` is set when the base64 digit
     /// with value `v` is acceptable there (two bits for a letter in a
@@ -97,32 +132,15 @@ pub struct Matcher {
 }
 
 impl Matcher {
-    /// A matcher for Ed25519 keys.
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
-    pub fn new(target: &str, case_insensitive: bool) -> Result<Self, String> {
-        Self::for_key(KeyType::Ed25519, target, case_insensitive)
-    }
-
-    pub fn for_key(
-        key_type: KeyType,
-        target: &str,
-        case_insensitive: bool,
-    ) -> Result<Self, String> {
+    pub fn new(key_type: KeyType, target: &str, case_insensitive: bool) -> Result<Self, String> {
         if target.is_empty() {
             return Err("target sequence cannot be empty".into());
         }
-        let searchable = key_type.searchable_len();
-        if target.len() > searchable {
-            return Err(match key_type {
-                KeyType::Ed25519 => format!(
-                    "target is {} characters, but only {searchable} characters of the public key depend on the key",
-                    target.len()
-                ),
-                KeyType::Mldsa44Ed25519 => format!(
-                    "target is {} characters, but only the first {searchable} characters after the fixed header are searched for this key type",
-                    target.len()
-                ),
-            });
+        if target.len() > SEARCHABLE_LEN {
+            return Err(format!(
+                "target is {} characters, but only the first {SEARCHABLE_LEN} characters after the fixed header are searched",
+                target.len()
+            ));
         }
         if let Some(bad) = target
             .chars()
@@ -132,26 +150,18 @@ impl Matcher {
                 "target contains {bad:?}, which can never appear in a public key (allowed: A-Z a-z 0-9 + /)"
             ));
         }
-        let mut needle = target.as_bytes().to_vec();
-        if case_insensitive {
-            needle.make_ascii_lowercase();
-        }
-        let masks = needle
-            .iter()
-            .map(|&c| {
+        let masks = target
+            .bytes()
+            .map(|c| {
                 let mut mask = 1u64 << base64_value(c).expect("checked above");
-                if case_insensitive && c.is_ascii_lowercase() {
-                    mask |= 1u64 << base64_value(c.to_ascii_uppercase()).expect("a letter");
+                if case_insensitive && c.is_ascii_alphabetic() {
+                    // Both cases of the letter.
+                    mask |= 1u64 << base64_value(c ^ 0x20).expect("a letter");
                 }
                 mask
             })
             .collect();
-        Ok(Self {
-            needle,
-            fold: case_insensitive,
-            key_type,
-            masks,
-        })
+        Ok(Self { key_type, masks })
     }
 
     pub fn key_type(&self) -> KeyType {
@@ -159,19 +169,18 @@ impl Matcher {
     }
 
     /// Acceptable base64 digits for each target character, as bit masks. The
-    /// GPU kernels for ssh-mldsa44-ed25519 keys read them.
+    /// GPU kernels read them.
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub fn masks(&self) -> &[u64] {
         &self.masks
     }
 
     /// Reports whether the 42 characters that encode `rho`, the first 32
-    /// bytes of an ML-DSA-44 public key, contain the target. Works on base64
+    /// bytes of an ML-DSA public key, contain the target. Works on base64
     /// digits directly: character `i` is bits `6i..6i+6` of `rho`.
     #[inline]
     pub fn matches_rho(&self, rho: &[u8; 32]) -> bool {
-        debug_assert_eq!(self.key_type, KeyType::Mldsa44Ed25519);
-        let mut digits = [0u8; MLDSA_SEARCHABLE_LEN];
+        let mut digits = [0u8; SEARCHABLE_LEN];
         for (group, bytes) in digits
             .as_chunks_mut::<4>()
             .0
@@ -199,50 +208,14 @@ impl Matcher {
         })
     }
 
-    /// The target bytes, lowercased for a case-insensitive search.
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
-    pub fn needle(&self) -> &[u8] {
-        &self.needle
-    }
-
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
-    pub fn case_insensitive(&self) -> bool {
-        self.fold
-    }
-
-    /// Reports whether an Ed25519 public key's base64 text contains the
-    /// target. Does not allocate.
-    #[inline]
-    pub fn matches(&self, public: &[u8; 32]) -> bool {
-        debug_assert_eq!(self.key_type, KeyType::Ed25519);
-        let mut raw = [0u8; 33];
-        raw[0] = 0x20; // last byte of the fixed header: length prefix of the key
-        raw[1..].copy_from_slice(public);
-        let mut encoded = [0u8; ENCODED_LEN];
-        Base64::encode(&raw, &mut encoded).expect("buffer is exactly the encoded length");
-        let haystack = &mut encoded[1..];
-        if self.fold {
-            haystack.make_ascii_lowercase();
-        }
-        haystack
-            .windows(self.needle.len())
-            .any(|window| window == self.needle.as_slice())
-    }
-
     /// Estimates how many keys must be tried on average.
     pub fn expected_attempts(&self) -> f64 {
         let per_position: f64 = self
-            .needle
+            .masks
             .iter()
-            .map(|c| {
-                if self.fold && c.is_ascii_lowercase() {
-                    2.0 / 64.0
-                } else {
-                    1.0 / 64.0
-                }
-            })
+            .map(|mask| mask.count_ones() as f64 / 64.0)
             .product();
-        let positions = (self.key_type.searchable_len() - self.needle.len() + 1) as f64;
+        let positions = (SEARCHABLE_LEN - self.masks.len() + 1) as f64;
         if per_position * positions >= 1.0 {
             1.0
         } else {
@@ -251,131 +224,122 @@ impl Matcher {
     }
 }
 
-/// Generates keys until one matches or `stop` is set.
-///
-/// Every candidate gets its own independent 256-bit seed from the operating
-/// system's CSPRNG and is derived by `ed25519-dalek` in the standard way; the
-/// only shortcut is that the SSH text form is produced on the stack instead of
-/// through heap-allocated SSH objects.
-pub fn search(
-    matcher: &Matcher,
-    total: &AtomicU64,
-    stop: &AtomicBool,
-) -> Result<Option<SigningKey>, String> {
-    // Wiped when the worker returns, so the winning seed does not linger here.
-    let mut seeds = Zeroizing::new([0u8; BATCH * SEED_LEN]);
-
-    while !stop.load(Ordering::Relaxed) {
-        OsRng
-            .try_fill_bytes(&mut seeds[..])
-            .map_err(|e| format!("reading system randomness: {e}"))?;
-
-        for (i, seed) in seeds.as_chunks::<SEED_LEN>().0.iter().enumerate() {
-            let key = SigningKey::from_bytes(seed);
-            if matcher.matches(key.verifying_key().as_bytes()) {
-                total.fetch_add(i as u64 + 1, Ordering::Relaxed);
-                stop.store(true, Ordering::Relaxed);
-                return Ok(Some(key));
-            }
-        }
-        total.fetch_add(BATCH as u64, Ordering::Relaxed);
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ssh_key::public::{Ed25519PublicKey, KeyData};
-    use ssh_key::PublicKey;
+    use base64ct::{Base64, Encoding};
 
-    const FIXED_PREFIX: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI";
+    #[test]
+    fn key_type_names_round_trip() {
+        for key_type in KeyType::ALL {
+            assert_eq!(KeyType::parse(key_type.name()), Ok(key_type));
+            assert_eq!(key_type.ssh_name(), format!("ssh-{}", key_type.name()));
+        }
+        assert_eq!(KeyType::DEFAULT, KeyType::Mldsa87P384);
+    }
 
-    fn openssh_line(key: &SigningKey) -> String {
-        let data = KeyData::Ed25519(Ed25519PublicKey(key.verifying_key().to_bytes()));
-        PublicKey::new(data, "").to_openssh().unwrap()
+    #[test]
+    fn classical_key_types_are_refused() {
+        let err = KeyType::parse("ed25519").unwrap_err();
+        assert_eq!(
+            err,
+            "ed25519 keys are no longer generated: 256-bit elliptic curves are being phased out. \
+             Use mldsa87-p384 (OpenSSH 10.7 or newer) or mldsa44-ed25519 (OpenSSH 10.6 or newer)"
+        );
+        for other in ["rsa", "ecdsa", "ssh-mldsa87-p384", "MLDSA87-P384", ""] {
+            let err = KeyType::parse(other).unwrap_err();
+            assert!(err.starts_with("unknown key type"), "{err}");
+            assert!(err.contains("mldsa87-p384") && err.contains("mldsa44-ed25519"));
+        }
+    }
+
+    /// The fixed header is the base64 of the type name and of the length of
+    /// the key that follows, both as SSH strings, and it ends on a character
+    /// boundary, so that the searched characters hold rho and nothing else.
+    #[test]
+    fn fixed_headers_encode_name_and_length() {
+        for (key_type, classical_len) in [
+            (KeyType::Mldsa87P384, 4 + 97), // an SSH string holding 04 || X || Y
+            (KeyType::Mldsa44Ed25519, 32),
+        ] {
+            let name = key_type.ssh_name().as_bytes();
+            let mut header = (name.len() as u32).to_be_bytes().to_vec();
+            header.extend_from_slice(name);
+            let key_len = key_type.mldsa_public_len() + classical_len;
+            header.extend_from_slice(&(key_len as u32).to_be_bytes());
+            assert_eq!(header.len() % 3, 0, "{key_type:?}");
+            assert_eq!(Base64::encode_string(&header), key_type.fixed_header());
+        }
     }
 
     #[test]
     fn rejects_impossible_targets() {
-        let too_long = "a".repeat(44);
-        for bad in ["", "ssh-ed25519", "a b", "abc=", "héllo", too_long.as_str()] {
-            assert!(Matcher::new(bad, false).is_err(), "{bad:?} was accepted");
-        }
-        let longest = "a".repeat(43);
-        for good in ["a", "Yeg", "a+/9", longest.as_str()] {
-            assert!(Matcher::new(good, false).is_ok(), "{good:?} was rejected");
-        }
-    }
-
-    #[test]
-    fn matches_agrees_with_real_public_key_line() {
-        for _ in 0..200 {
-            let mut seed = [0u8; 32];
-            OsRng.fill_bytes(&mut seed);
-            let key = SigningKey::from_bytes(&seed);
-            let line = openssh_line(&key);
-            assert!(line.starts_with(FIXED_PREFIX), "unexpected line {line}");
-            let variable = &line[FIXED_PREFIX.len()..];
-            assert_eq!(variable.len(), SEARCHABLE_LEN);
-            let public = key.verifying_key().to_bytes();
-
-            for n in [1usize, 3, 6] {
-                for off in [0usize, 10, SEARCHABLE_LEN - n] {
-                    let target = &variable[off..off + n];
-                    assert!(Matcher::new(target, false).unwrap().matches(&public));
-                    let upper = target.to_ascii_uppercase();
-                    assert!(Matcher::new(&upper, true).unwrap().matches(&public));
-                }
+        let too_long = "a".repeat(SEARCHABLE_LEN + 1);
+        for key_type in KeyType::ALL {
+            for bad in ["", "ssh-mldsa", "a b", "abc=", "héllo", too_long.as_str()] {
+                assert!(
+                    Matcher::new(key_type, bad, false).is_err(),
+                    "{bad:?} was accepted"
+                );
             }
-            // The fixed header must not count as a match.
-            let header = Matcher::new("AAAAC3NzaC1lZDI1NTE5AAAAI", false).unwrap();
-            assert!(!header.matches(&public));
-        }
-    }
-
-    #[test]
-    fn case_sensitive_search_respects_case() {
-        let mut seed = [0u8; 32];
-        loop {
-            OsRng.fill_bytes(&mut seed);
-            let key = SigningKey::from_bytes(&seed);
-            let line = openssh_line(&key);
-            let variable = &line[FIXED_PREFIX.len()..];
-            let Some(pos) = variable.find(|c: char| c.is_ascii_lowercase()) else {
-                continue;
-            };
-            let target = &variable[pos..pos + 1];
-            let swapped = target.to_ascii_uppercase();
-            if variable.contains(&swapped) {
-                continue;
+            let longest = "a".repeat(SEARCHABLE_LEN);
+            for good in ["a", "Yeg", "a+/9", longest.as_str()] {
+                assert!(
+                    Matcher::new(key_type, good, false).is_ok(),
+                    "{good:?} was rejected"
+                );
             }
-            let public = key.verifying_key().to_bytes();
-            assert!(!Matcher::new(&swapped, false).unwrap().matches(&public));
-            assert!(Matcher::new(&swapped, true).unwrap().matches(&public));
-            break;
         }
+        assert_eq!(
+            Matcher::new(KeyType::DEFAULT, &too_long, false).unwrap_err(),
+            "target is 43 characters, but only the first 42 characters after the fixed header are searched"
+        );
     }
 
     #[test]
-    fn search_finds_matching_key() {
-        let matcher = Matcher::new("ab", true).unwrap();
-        let total = AtomicU64::new(0);
-        let stop = AtomicBool::new(false);
-        let key = search(&matcher, &total, &stop).unwrap().expect("a key");
-        let line = openssh_line(&key);
-        assert!(line[FIXED_PREFIX.len()..]
-            .to_ascii_lowercase()
-            .contains("ab"));
-        assert!(total.load(Ordering::Relaxed) > 0);
-        assert!(stop.load(Ordering::Relaxed));
+    fn masks_cover_both_cases_only_when_asked() {
+        let value = |c: u8| base64_value(c).unwrap();
+        let exact = Matcher::new(KeyType::DEFAULT, "aZ9+", false).unwrap();
+        assert_eq!(
+            exact.masks(),
+            [
+                1 << value(b'a'),
+                1 << value(b'Z'),
+                1 << value(b'9'),
+                1 << value(b'+')
+            ]
+        );
+        let folded = Matcher::new(KeyType::DEFAULT, "aZ9+", true).unwrap();
+        assert_eq!(
+            folded.masks(),
+            [
+                1 << value(b'a') | 1 << value(b'A'),
+                1 << value(b'z') | 1 << value(b'Z'),
+                1 << value(b'9'),
+                1 << value(b'+')
+            ]
+        );
     }
 
     #[test]
-    fn search_stops_when_asked() {
-        let matcher = Matcher::new(&"z".repeat(40), false).unwrap();
-        let total = AtomicU64::new(0);
-        let stop = AtomicBool::new(true);
-        assert!(search(&matcher, &total, &stop).unwrap().is_none());
+    fn expected_attempts_follow_the_target() {
+        let check = |target: &str, fold, want: f64| {
+            let got = Matcher::new(KeyType::DEFAULT, target, fold)
+                .unwrap()
+                .expected_attempts();
+            assert!(
+                (got / want - 1.0).abs() < 1e-12,
+                "{target}: {got} != {want}"
+            );
+        };
+        // One exact character has 42 places to be in.
+        check("a", false, 64.0 / 42.0);
+        // In either case it is more likely than not in the first key tried.
+        check("a", true, 1.0);
+        // Four exact characters fit in 39 positions.
+        check("abcd", false, 64f64.powi(4) / 39.0);
+        // A letter in either case is twice as likely; a digit is not.
+        check("abcd", true, 32f64.powi(4) / 39.0);
+        check("ab12", true, 32f64.powi(2) * 64f64.powi(2) / 39.0);
     }
 }

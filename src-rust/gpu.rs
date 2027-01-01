@@ -6,6 +6,8 @@
 //! and the CPU-side verification. Whether a usable GPU exists is decided at
 //! run time; without one the caller falls back to the CPU search.
 //!
+//! The kernel computes only the public seed rho of each candidate, one Keccak
+//! permutation, and tests the 42 characters it fills (see `crate::mldsa`).
 //! The GPU only proposes candidates. Every match is re-derived and checked on
 //! the CPU (see [`verify`]) before it is returned, so a GPU or driver fault
 //! can cost time but cannot produce a wrong or weak key.
@@ -19,22 +21,23 @@ mod metal;
 #[cfg(target_os = "macos")]
 use metal as backend;
 
-/// The search for ssh-mldsa44-ed25519 keys, on either backend.
-mod mldsa;
-
 pub use backend::{device_count, Gpu};
 
+use crate::mldsa::{self as keys, CompositeKey};
 use crate::search::{KeyType, Matcher};
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use chacha20::ChaCha20;
-use ed25519_dalek::SigningKey;
 use ssh_key::rand_core::{OsRng, RngCore};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use zeroize::Zeroizing;
 
-// Kernel parameter and result sizes in 32-bit words. The kernels document the
-// layouts; `param_words` and `verify` follow them.
-const PARAM_WORDS: usize = 24;
+// Kernel parameter and result layout in 32-bit words. The kernels document
+// it; `param_words` and `verify` follow it.
+const PARAM_WORDS: usize = 98;
+/// The ChaCha20 key and nonce, which start the parameters.
+const KEY_WORDS: usize = 11;
+const DOMAIN_OFFSET: usize = 13;
+const MASK_OFFSET: usize = 14;
 const RESULT_WORDS: usize = 11;
 
 /// Opens the selected GPUs, or all of them when `selection` is `None`, in
@@ -82,53 +85,36 @@ pub fn open_gpus(
 }
 
 impl Gpu {
-    /// Compares the GPU with the CPU libraries on the RFC 8032 key and on
-    /// random seeds, and its ChaCha20 with the `chacha20` crate. Catches
-    /// driver or compiler faults before any search runs.
+    /// Compares the GPU's ChaCha20 with the `chacha20` crate, and one launch
+    /// of the real search kernel with the CPU: rho and the match decision for
+    /// every seed. Catches driver or compiler faults before any search runs.
     fn self_test(&self) -> Result<(), String> {
         let fail = |what: &str| format!("GPU self-test failed ({what}); not using the GPU");
-
-        let mut seeds = vec![[0u8; 32]; 256];
-        seeds[0] = hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
-        for seed in &mut seeds[1..] {
-            OsRng.fill_bytes(seed);
-        }
-        let derived = self.derive_public_keys(&seeds)?;
-        if derived[0] != hex32("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a") {
-            return Err(fail("RFC 8032 test vector"));
-        }
-        for (seed, public) in seeds.iter().zip(&derived) {
-            if SigningKey::from_bytes(seed).verifying_key().as_bytes() != public {
-                return Err(fail("key derivation"));
-            }
-        }
 
         let mut key = [0u8; 32];
         let mut nonce = [0u8; 12];
         OsRng.fill_bytes(&mut key);
         OsRng.fill_bytes(&mut nonce);
-        let blocks = self.chacha_blocks(&param_words(&key, &nonce, None), 1000, 64)?;
+        let blocks = self.chacha_blocks(&key_words(&key, &nonce), 1000, 64)?;
         if blocks != chacha_reference(&key, &nonce, 1000, 64) {
             return Err(fail("ChaCha20"));
         }
 
-        // One group of the real search kernel: seeds, batched inversion,
-        // encoding and the match decision, for every key it produces.
-        let matcher = Matcher::new("A", false)?;
-        let (pubs, hits) = self.search_dump(&param_words(&key, &nonce, Some(&matcher)), 1)?;
-        let keystream = Zeroizing::new(chacha_keystream(&key, &nonce, 0, (pubs.len() / 2) as u32));
-        for (i, (public, hit)) in pubs.iter().zip(&hits).enumerate() {
+        let key_type = self.key_type();
+        let matcher = Matcher::new(key_type, "aB", true)?;
+        let (rhos, hits) = dump(self, &matcher, &key, &nonce, 1, 4)?;
+        let keystream = Zeroizing::new(chacha_keystream(&key, &nonce, 0, (rhos.len() / 2) as u32));
+        for (i, (rho, hit)) in rhos.iter().zip(&hits).enumerate() {
             let seed: [u8; 32] = keystream[32 * i..32 * i + 32].try_into().expect("32 bytes");
-            let expected = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
-            if public != &expected || *hit != matcher.matches(&expected) {
+            if rho != &keys::rho_from_seed(key_type, &seed) || *hit != matcher.matches_rho(rho) {
                 return Err(fail("search kernel"));
             }
         }
         Ok(())
     }
 
-    /// Fails unless this GPU was opened, and so self-tested and sized, for
-    /// `key_type` keys.
+    /// Fails unless this GPU was opened, and so self-tested, for `key_type`
+    /// keys.
     fn require(&self, key_type: KeyType) -> Result<(), String> {
         if self.key_type() == key_type {
             return Ok(());
@@ -141,19 +127,19 @@ impl Gpu {
         ))
     }
 
-    /// Searches for an Ed25519 key until a verified match is found or `stop`
-    /// is set.
+    /// Searches for a key of the matcher's type until a verified match is
+    /// found or `stop` is set.
     pub fn search(
         &self,
         matcher: &Matcher,
         total: &AtomicU64,
         stop: &AtomicBool,
-    ) -> Result<Option<SigningKey>, String> {
-        self.require(KeyType::Ed25519)?;
-        let mut session = self.search_session()?;
+    ) -> Result<Option<CompositeKey>, String> {
+        self.require(matcher.key_type())?;
+        let blocks = self.blocks_per_thread();
+        let mut session = self.session()?;
         let outcome = search_loop(self.keys_per_launch(), total, stop, |key, nonce| {
-            let words = Zeroizing::new(param_words(key, nonce, Some(matcher)));
-            session.launch(&words)
+            session.launch(&param_words(key, nonce, matcher, blocks))
         })
         .and_then(|found| match found {
             Some((key, nonce, found)) => verify(matcher, &key, &nonce, &found).map(Some),
@@ -166,8 +152,8 @@ impl Gpu {
     }
 }
 
-/// A match as a search kernel reports it, with the ChaCha20 key and nonce of
-/// the launch that found it.
+/// A match as the search kernel reports it, with the ChaCha20 key and nonce
+/// of the launch that found it.
 type Found = (Zeroizing<[u8; 32]>, [u8; 12], [u32; RESULT_WORDS]);
 
 /// Runs `launch` again and again, each time with a fresh ChaCha20 key, until
@@ -213,15 +199,16 @@ fn finish_search<K>(
     }
 }
 
-/// Rebuilds a GPU match on the CPU: the seed from an audited ChaCha20, the
-/// key from ed25519-dalek, and the pattern test from [`Matcher`]. Only a key
-/// that passes all three is ever returned.
+/// Rebuilds a GPU match on the CPU: the seed from an audited ChaCha20, rho
+/// from the CPU's Keccak, the pattern test from [`Matcher`], and then the
+/// whole key from the `ml-dsa` crate, which must agree (see
+/// [`keys::finish`]). Only a key that passes all of them is ever returned.
 fn verify(
     matcher: &Matcher,
     key: &[u8; 32],
     nonce: &[u8; 12],
     found: &[u32; RESULT_WORDS],
-) -> Result<SigningKey, String> {
+) -> Result<CompositeKey, String> {
     let (block, half) = (found[1], found[2] as usize);
     if half > 1 {
         return Err("GPU returned an invalid result".into());
@@ -231,19 +218,18 @@ fn verify(
         .try_into()
         .expect("32 bytes");
     let seed = Zeroizing::new(seed);
-    let signing = SigningKey::from_bytes(&seed);
 
-    let public = signing.verifying_key().to_bytes();
-    if public != reported_bytes(found) {
-        return Err("GPU result failed verification (public key mismatch); this is a bug".into());
+    let reported = reported_bytes(found);
+    if keys::rho_from_seed(matcher.key_type(), &seed) != reported {
+        return Err("GPU result failed verification (public seed mismatch); this is a bug".into());
     }
-    if !matcher.matches(&public) {
+    if !matcher.matches_rho(&reported) {
         return Err("GPU result failed verification (pattern mismatch); this is a bug".into());
     }
-    Ok(signing)
+    keys::finish(matcher, &seed)
 }
 
-/// The 32 bytes a search kernel reports with a match (result words 3 to 10).
+/// The rho the search kernel reports with a match (result words 3 to 10).
 fn reported_bytes(found: &[u32; RESULT_WORDS]) -> [u8; 32] {
     let mut reported = [0u8; 32];
     for (chunk, word) in reported
@@ -265,26 +251,63 @@ fn launch_nonce(launch_index: u64) -> [u8; 12] {
     nonce
 }
 
-/// Kernel parameter block; the layout is documented in the kernels.
-fn param_words(key: &[u8; 32], nonce: &[u8; 12], matcher: Option<&Matcher>) -> [u32; PARAM_WORDS] {
-    let mut words = [0u32; PARAM_WORDS];
+/// The most ChaCha20 blocks per thread that `threads` threads can use in one
+/// launch. Thread t uses blocks t * n to (t + 1) * n - 1, and the block counter
+/// has 32 bits, so a larger n would wrap the counter and reuse seeds.
+fn max_blocks_per_thread(threads: u64) -> u32 {
+    (u32::MAX as u64 / threads.max(1)) as u32
+}
+
+/// The ChaCha20 key and nonce as the kernels take them.
+fn key_words(key: &[u8; 32], nonce: &[u8; 12]) -> Zeroizing<[u32; KEY_WORDS]> {
+    let mut words = Zeroizing::new([0u32; KEY_WORDS]);
     for (word, chunk) in words[..8].iter_mut().zip(key.as_chunks::<4>().0) {
         *word = u32::from_le_bytes(*chunk);
     }
-    for (word, chunk) in words[8..11].iter_mut().zip(nonce.as_chunks::<4>().0) {
+    for (word, chunk) in words[8..].iter_mut().zip(nonce.as_chunks::<4>().0) {
         *word = u32::from_le_bytes(*chunk);
     }
-    if let Some(matcher) = matcher {
-        let needle = matcher.needle();
-        words[11] = needle.len() as u32;
-        words[12] = matcher.case_insensitive() as u32;
-        let mut bytes = [0u8; 44];
-        bytes[..needle.len()].copy_from_slice(needle);
-        for (word, chunk) in words[13..].iter_mut().zip(bytes.as_chunks::<4>().0) {
-            *word = u32::from_le_bytes(*chunk);
-        }
+    words
+}
+
+/// Parameter block of the search kernels; the layout is documented in
+/// vanity.cu.
+fn param_words(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    matcher: &Matcher,
+    blocks_per_thread: u32,
+) -> Zeroizing<[u32; PARAM_WORDS]> {
+    let mut words = Zeroizing::new([0u32; PARAM_WORDS]);
+    words[..KEY_WORDS].copy_from_slice(&key_words(key, nonce)[..]);
+    let masks = matcher.masks();
+    words[11] = masks.len() as u32;
+    words[12] = blocks_per_thread;
+    words[DOMAIN_OFFSET] = matcher.key_type().rho_domain();
+    for (pair, mask) in words[MASK_OFFSET..]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(masks)
+    {
+        pair[0] = *mask as u32;
+        pair[1] = (*mask >> 32) as u32;
     }
     words
+}
+
+/// Runs the real search kernel on `grid` blocks but returns every rho it
+/// derived and the kernel's own match decision for each.
+fn dump(
+    gpu: &Gpu,
+    matcher: &Matcher,
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    grid: u32,
+    blocks_per_thread: u32,
+) -> Result<(Vec<[u8; 32]>, Vec<bool>), String> {
+    let words = param_words(key, nonce, matcher, blocks_per_thread);
+    gpu.dump(&words, grid, blocks_per_thread)
 }
 
 /// `count` ChaCha20 blocks starting at block `first`, from the `chacha20` crate.
@@ -305,51 +328,35 @@ fn chacha_reference(key: &[u8; 32], nonce: &[u8; 12], first: u32, count: u32) ->
         .collect()
 }
 
-fn hex32(s: &str) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).expect("valid hex");
-    }
-    out
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::gpu::backend::THREADS_PER_GROUP;
     use crate::search::SEARCHABLE_LEN;
+    use base64ct::{Base64, Encoding};
     use sha2::{Digest, Sha256};
-    use ssh_key::public::{Ed25519PublicKey, KeyData};
-    use ssh_key::PublicKey;
     use std::sync::OnceLock;
 
-    const FIXED_PREFIX: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI";
-    const KEYS_PER_GROUP: usize =
-        backend::KEYS_PER_THREAD as usize * backend::THREADS_PER_GROUP as usize;
-
-    /// GPU 0, opened for Ed25519 keys. Without a GPU the tests pass
+    /// GPU 0, opened for `key_type` keys. Without a GPU the tests pass
     /// trivially, unless REQUIRE_GPU=1 is set. A GPU that exists but does not
     /// open, for example because its kernel does not compile or its self-test
     /// fails, always fails the test.
-    pub(in crate::gpu) fn gpu() -> Option<&'static Gpu> {
-        static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
-        GPU.get_or_init(|| open_for_tests(KeyType::Ed25519))
+    pub(in crate::gpu) fn gpu(key_type: KeyType) -> Option<&'static Gpu> {
+        static GPUS: [OnceLock<Option<Gpu>>; 2] = [OnceLock::new(), OnceLock::new()];
+        let slot = KeyType::ALL
+            .iter()
+            .position(|t| *t == key_type)
+            .expect("a known key type");
+        GPUS[slot]
+            .get_or_init(|| {
+                if !gpu_present() {
+                    return None;
+                }
+                let gpu = Gpu::open(0, key_type)
+                    .unwrap_or_else(|e| panic!("GPU 0 exists but does not work: {e}"));
+                Some(gpu)
+            })
             .as_ref()
-    }
-
-    /// GPU 0, opened for ssh-mldsa44-ed25519 keys, on the same terms.
-    pub(in crate::gpu) fn mldsa_gpu() -> Option<&'static Gpu> {
-        static GPU: OnceLock<Option<Gpu>> = OnceLock::new();
-        GPU.get_or_init(|| open_for_tests(KeyType::Mldsa44Ed25519))
-            .as_ref()
-    }
-
-    fn open_for_tests(key_type: KeyType) -> Option<Gpu> {
-        if !gpu_present() {
-            return None;
-        }
-        let gpu = Gpu::open(0, key_type)
-            .unwrap_or_else(|e| panic!("GPU 0 exists but does not work: {e}"));
-        Some(gpu)
     }
 
     /// Whether the machine has a GPU to test. Panics when it has none and
@@ -367,16 +374,14 @@ pub(super) mod tests {
         }
     }
 
-    fn random_seeds(n: usize) -> Vec<[u8; 32]> {
-        let mut seeds = vec![[0u8; 32]; n];
-        for seed in &mut seeds {
-            OsRng.fill_bytes(seed);
-        }
-        seeds
+    fn random_key() -> [u8; 32] {
+        let mut key = [0u8; 32];
+        OsRng.fill_bytes(&mut key);
+        key
     }
 
     /// Runs `check` over `items` on every CPU thread.
-    pub(in crate::gpu) fn par_check<T: Sync>(items: &[T], check: impl Fn(usize, &T) + Sync) {
+    fn par_check<T: Sync>(items: &[T], check: impl Fn(usize, &T) + Sync) {
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         let chunk = items.len().div_ceil(threads).max(1);
         std::thread::scope(|s| {
@@ -391,20 +396,6 @@ pub(super) mod tests {
         });
     }
 
-    fn openssh_text(public: &[u8; 32]) -> String {
-        let line = PublicKey::new(KeyData::Ed25519(Ed25519PublicKey(*public)), "")
-            .to_openssh()
-            .unwrap();
-        line[FIXED_PREFIX.len()..].to_owned()
-    }
-
-    #[test]
-    fn layout_constants_match_kernel() {
-        assert_eq!(kernel_define("KEYS_PER_THREAD"), backend::KEYS_PER_THREAD);
-        assert_eq!(kernel_define("PARAM_WORDS") as usize, PARAM_WORDS);
-        assert_eq!(kernel_define("SEARCHABLE") as usize, SEARCHABLE_LEN);
-    }
-
     /// Reads `#define NAME value` from the backend's kernel source.
     pub(in crate::gpu) fn kernel_define(name: &str) -> u32 {
         define(backend::SOURCE, name)
@@ -414,6 +405,16 @@ pub(super) mod tests {
         let prefix = format!("#define {name} ");
         let line = source.lines().find(|l| l.starts_with(&prefix)).expect(name);
         line[prefix.len()..].trim().parse().expect(name)
+    }
+
+    #[test]
+    fn layout_constants_match_kernel() {
+        assert_eq!(kernel_define("MLDSA_SEARCHABLE") as usize, SEARCHABLE_LEN);
+        assert_eq!(kernel_define("MLDSA_PARAM_WORDS") as usize, PARAM_WORDS);
+        assert_eq!(kernel_define("MLDSA_DOMAIN_OFFSET") as usize, DOMAIN_OFFSET);
+        assert_eq!(kernel_define("MLDSA_MASK_OFFSET") as usize, MASK_OFFSET);
+        // One 64-bit mask for each of the 42 characters a target can have.
+        assert_eq!(MASK_OFFSET + 2 * SEARCHABLE_LEN, PARAM_WORDS);
     }
 
     // Both kernels and the PTX are checked on every OS, so that a change to
@@ -461,11 +462,6 @@ pub(super) mod tests {
 
     #[test]
     fn kernels_share_constants_and_layout() {
-        for marker in ["FE_D2 =", "FE_BX =", "FE_BY =", "SHA512_K[80] =", "iv[8] ="] {
-            let cuda = hex_literals_after(CUDA_KERNEL, marker);
-            assert!(!cuda.is_empty(), "{marker}");
-            assert_eq!(cuda, hex_literals_after(METAL_KERNEL, marker), "{marker}");
-        }
         // Metal keeps the Keccak round constants bit-interleaved: the even
         // bits of each constant, then its odd bits.
         let interleaved: Vec<String> = hex_literals_after(CUDA_KERNEL, "KECCAK_RC[24] =")
@@ -481,12 +477,9 @@ pub(super) mod tests {
             hex_literals_after(METAL_KERNEL, "KECCAK_RC_INTERLEAVED[24] =")
         );
         for name in [
-            "KEYS_PER_THREAD",
-            "PARAM_WORDS",
-            "SEARCHABLE",
-            "MAX_NEEDLE",
             "MLDSA_SEARCHABLE",
             "MLDSA_PARAM_WORDS",
+            "MLDSA_DOMAIN_OFFSET",
             "MLDSA_MASK_OFFSET",
         ] {
             assert_eq!(
@@ -495,173 +488,192 @@ pub(super) mod tests {
                 "{name}"
             );
         }
-    }
-
-    #[test]
-    fn rfc8032_test_vectors() {
-        let Some(gpu) = gpu() else { return };
-        let vectors = [
-            (
-                "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
-                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
-            ),
-            (
-                "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
-                "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
-            ),
-            (
-                "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
-                "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
-            ),
-        ];
-        let seeds: Vec<_> = vectors.iter().map(|(s, _)| hex32(s)).collect();
-        let derived = gpu.derive_public_keys(&seeds).unwrap();
-        for ((seed, expected), got) in vectors.iter().zip(&derived) {
-            assert_eq!(got, &hex32(expected), "seed {seed}");
-        }
-    }
-
-    #[test]
-    fn derivation_matches_ed25519_dalek() {
-        let Some(gpu) = gpu() else { return };
-        let seeds = random_seeds(1 << 18);
-        let derived = gpu.derive_public_keys(&seeds).unwrap();
-        par_check(&seeds, |i, seed| {
-            assert_eq!(
-                SigningKey::from_bytes(seed).verifying_key().as_bytes(),
-                &derived[i],
-                "seed {i}"
-            );
-        });
-    }
-
-    #[test]
-    fn derivation_handles_extreme_seeds() {
-        let Some(gpu) = gpu() else { return };
-        let mut seeds = vec![[0u8; 32], [0xff; 32], [0x80; 32], [0x01; 32]];
-        for i in 0..32 {
-            let mut s = [0u8; 32];
-            s[i] = 1;
-            seeds.push(s);
-        }
-        let derived = gpu.derive_public_keys(&seeds).unwrap();
-        for (seed, got) in seeds.iter().zip(&derived) {
-            assert_eq!(SigningKey::from_bytes(seed).verifying_key().as_bytes(), got);
+        // Neither kernel may fix the key type: what is hashed after the seed
+        // comes from the parameters.
+        for kernel in [CUDA_KERNEL, METAL_KERNEL] {
+            assert!(kernel.contains("params[MLDSA_DOMAIN_OFFSET]"));
+            assert!(!kernel.contains("0x1f0404U") && !kernel.contains("0x1f0404u"));
         }
     }
 
     #[test]
     fn chacha20_matches_rfc8439_and_crate() {
-        let Some(gpu) = gpu() else { return };
+        let Some(gpu) = gpu(KeyType::DEFAULT) else {
+            return;
+        };
         // RFC 8439 section 2.3.2.
         let key: [u8; 32] = core::array::from_fn(|i| i as u8);
         let nonce = [0, 0, 0, 9, 0, 0, 0, 0x4a, 0, 0, 0, 0];
         let expected = "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e\
                         d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e";
-        let words = gpu
-            .chacha_blocks(&param_words(&key, &nonce, None), 1, 1)
-            .unwrap();
+        let words = gpu.chacha_blocks(&key_words(&key, &nonce), 1, 1).unwrap();
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, expected);
         assert_eq!(chacha_keystream(&key, &nonce, 1, 1), bytes);
 
         for _ in 0..8 {
-            let mut key = [0u8; 32];
+            let key = random_key();
             let mut nonce = [0u8; 12];
-            OsRng.fill_bytes(&mut key);
             OsRng.fill_bytes(&mut nonce);
             let first = OsRng.next_u32() >> 4;
             assert_eq!(
-                gpu.chacha_blocks(&param_words(&key, &nonce, None), first, 4096)
+                gpu.chacha_blocks(&key_words(&key, &nonce), first, 4096)
                     .unwrap(),
                 chacha_reference(&key, &nonce, first, 4096)
             );
         }
     }
 
-    /// The full search kernel (ChaCha20 seeds, batched inversion, base64,
-    /// matching) against the CPU for every key it produces.
-    fn check_search_kernel(target: &str, case_insensitive: bool, groups: u32) -> (usize, usize) {
-        let Some(gpu) = gpu() else { return (0, 0) };
-        let matcher = Matcher::new(target, case_insensitive).unwrap();
-        let mut key = [0u8; 32];
-        OsRng.fill_bytes(&mut key);
-        let nonce = launch_nonce(7);
-        let (pubs, hits) = gpu
-            .search_dump(&param_words(&key, &nonce, Some(&matcher)), groups)
-            .unwrap();
-        assert_eq!(pubs.len(), groups as usize * KEYS_PER_GROUP);
-        let keystream = chacha_keystream(&key, &nonce, 0, (pubs.len() / 2) as u32);
+    /// Threadgroups for `seeds` seeds at `blocks` ChaCha20 blocks per thread,
+    /// so that a test checks the same number of seeds on every backend.
+    fn groups_for(seeds: u32, blocks: u32) -> u32 {
+        seeds / (THREADS_PER_GROUP * blocks * 2)
+    }
 
-        par_check(&pubs, |i, public| {
+    /// The 42 searched characters for a rho, from an ordinary base64 encoder.
+    fn rho_text(rho: &[u8; 32]) -> String {
+        let mut bytes = [0u8; 33];
+        bytes[..32].copy_from_slice(rho);
+        Base64::encode_string(&bytes)[..SEARCHABLE_LEN].to_owned()
+    }
+
+    /// The search kernel (ChaCha20 seeds, Keccak, matching) against the CPU
+    /// for every seed it tries. Returns the rhos and the hit count.
+    fn check_kernel(
+        matcher: &Matcher,
+        key: &[u8; 32],
+        grid: u32,
+        blocks: u32,
+    ) -> (Vec<[u8; 32]>, usize) {
+        let key_type = matcher.key_type();
+        let Some(gpu) = gpu(key_type) else {
+            return (Vec::new(), 0);
+        };
+        let nonce = launch_nonce(3);
+        let (rhos, hits) = dump(gpu, matcher, key, &nonce, grid, blocks).unwrap();
+        assert_eq!(rhos.len(), (grid * THREADS_PER_GROUP * blocks * 2) as usize);
+        let keystream = chacha_keystream(key, &nonce, 0, (rhos.len() / 2) as u32);
+        par_check(&rhos, |i, rho| {
             let seed: [u8; 32] = keystream[32 * i..32 * i + 32].try_into().unwrap();
-            let expected = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
-            assert_eq!(public, &expected, "key {i}");
-            assert_eq!(
-                hits[i],
-                matcher.matches(&expected),
-                "match decision for key {i}"
-            );
+            assert_eq!(rho, &keys::rho_from_seed(key_type, &seed), "rho {i}");
+            assert_eq!(hits[i], matcher.matches_rho(rho), "match decision for {i}");
         });
-        // Cross-check the matcher itself against the real OpenSSH text.
-        for (public, hit) in pubs.iter().zip(&hits).take(2000) {
-            let text = openssh_text(public);
-            assert_eq!(text.len(), SEARCHABLE_LEN);
-            let found = if case_insensitive {
-                text.to_ascii_lowercase()
-                    .contains(&target.to_ascii_lowercase())
-            } else {
-                text.contains(target)
-            };
-            assert_eq!(*hit, found, "{text}");
-        }
-        (pubs.len(), hits.iter().filter(|h| **h).count())
+        let count = hits.iter().filter(|h| **h).count();
+        (rhos, count)
     }
 
-    /// Enough groups for about 128K keys, whatever the backend's group size.
-    fn test_groups() -> u32 {
-        ((1 << 17) / KEYS_PER_GROUP).max(1) as u32
-    }
-
-    // Targets cover both ends of each character class (A Z a z 0 9 + /), so an
-    // off-by-one in the base64 alphabet or the case folding shows up.
     #[test]
-    fn search_kernel_matches_cpu_case_sensitive() {
-        for target in ["Ab", "Zz", "a0", "9+", "/A", "zZ"] {
-            let (n, hits) = check_search_kernel(target, false, test_groups());
-            if n > 0 {
-                assert!(hits > 0 && hits < n, "{target}: {hits} of {n} matched");
+    fn kernel_matches_cpu() {
+        let key = random_key();
+        // Lengths 1 to 3 exercise the two fast masks and the full check; the
+        // characters cover both ends of each class of the base64 alphabet.
+        for (target, fold) in [
+            ("A", false),
+            ("/", false),
+            ("Zz", false),
+            ("a0", true),
+            ("9+", false),
+            ("zZ", true),
+            ("Ab0", false),
+            ("z9/", true),
+            ("abcd", true),
+        ] {
+            for key_type in KeyType::ALL {
+                let matcher = Matcher::new(key_type, target, fold).unwrap();
+                let (rhos, hits) = check_kernel(&matcher, &key, groups_for(1 << 16, 8), 8);
+                if !rhos.is_empty() && target.len() <= 3 {
+                    assert!(hits > 0 && hits < rhos.len(), "{target}: {hits} hits");
+                }
+                // Cross-check the matcher itself against real base64 text.
+                for rho in rhos.iter().take(2000) {
+                    let text = rho_text(rho);
+                    let found = if fold {
+                        text.to_ascii_lowercase()
+                            .contains(&target.to_ascii_lowercase())
+                    } else {
+                        text.contains(target)
+                    };
+                    assert_eq!(matcher.matches_rho(rho), found, "{target} in {text}");
+                }
             }
         }
     }
 
+    /// The two key types hash the same seeds to different public seeds, and
+    /// the kernel must follow the type it is asked for.
     #[test]
-    fn search_kernel_matches_cpu_case_insensitive() {
-        for target in ["xY", "Za", "Az", "zZ", "a9", "+m", "/Q"] {
-            let (n, hits) = check_search_kernel(target, true, test_groups());
-            if n > 0 {
-                assert!(hits > 0 && hits < n, "{target}: {hits} of {n} matched");
+    fn kernel_derives_a_different_rho_for_each_key_type() {
+        let key = random_key();
+        let [newer, older] = KeyType::ALL;
+        let groups = groups_for(1 << 11, 2);
+        let rhos = |key_type| {
+            let matcher = Matcher::new(key_type, "A", false).unwrap();
+            check_kernel(&matcher, &key, groups, 2).0
+        };
+        let (a, b) = (rhos(newer), rhos(older));
+        assert_eq!(a.len(), b.len());
+        assert!(a.iter().zip(&b).all(|(a, b)| a != b));
+    }
+
+    /// Long targets taken from keys the kernel will see again, at the start,
+    /// the middle and the very end of the searched text.
+    #[test]
+    fn kernel_finds_long_targets_at_every_position() {
+        let key = random_key();
+        let key_type = KeyType::DEFAULT;
+        let matcher = |target: &str, fold| Matcher::new(key_type, target, fold).unwrap();
+        let groups = groups_for(1 << 11, 2);
+        let (rhos, _) = check_kernel(&matcher("A", false), &key, groups, 2);
+        if rhos.is_empty() {
+            return;
+        }
+        for (index, start, len) in [
+            (0usize, 0usize, SEARCHABLE_LEN),
+            (1, 0, 20),
+            (rhos.len() / 2, 11, 20),
+            (rhos.len() - 1, SEARCHABLE_LEN - 20, 20),
+            (7, SEARCHABLE_LEN - 1, 1),
+            (9, SEARCHABLE_LEN - 2, 2),
+            (11, SEARCHABLE_LEN - 3, 3),
+        ] {
+            let text = rho_text(&rhos[index]);
+            let target = &text[start..start + len];
+            for fold in [false, true] {
+                let matcher = matcher(target, fold);
+                assert!(matcher.matches_rho(&rhos[index]));
+                // check_kernel compares every decision with the CPU, so this
+                // also proves the kernel found key `index`.
+                let (_, hits) = check_kernel(&matcher, &key, groups, 2);
+                assert!(hits >= 1, "{target}");
             }
         }
     }
 
     #[test]
     fn search_returns_verified_key() {
-        let Some(gpu) = gpu() else { return };
-        let matcher = Matcher::new("Yeg", false).unwrap();
-        let total = AtomicU64::new(0);
-        let stop = AtomicBool::new(false);
-        let key = gpu.search(&matcher, &total, &stop).unwrap().expect("a key");
-        assert!(openssh_text(&key.verifying_key().to_bytes()).contains("Yeg"));
-        assert!(total.load(Ordering::Relaxed) >= gpu.keys_per_launch());
-        assert!(stop.load(Ordering::Relaxed));
+        for key_type in KeyType::ALL {
+            let Some(gpu) = gpu(key_type) else { return };
+            let matcher = Matcher::new(key_type, "Yegor", true).unwrap();
+            let total = AtomicU64::new(0);
+            let stop = AtomicBool::new(false);
+            let key = gpu.search(&matcher, &total, &stop).unwrap().expect("a key");
+            assert_eq!(key.key_type(), key_type);
+            assert!(rho_text(key.rho()).to_ascii_lowercase().contains("yegor"));
+            assert!(keys::tests::searched_text(key_type, &key.public_line())
+                .to_ascii_lowercase()
+                .contains("yegor"));
+            assert!(total.load(Ordering::Relaxed) >= gpu.keys_per_launch());
+            assert!(stop.load(Ordering::Relaxed));
+        }
     }
 
     #[test]
     fn search_stops_when_asked() {
-        let Some(gpu) = gpu() else { return };
-        let matcher = Matcher::new(&"z".repeat(40), false).unwrap();
+        let Some(gpu) = gpu(KeyType::DEFAULT) else {
+            return;
+        };
+        let matcher = Matcher::new(KeyType::DEFAULT, &"z".repeat(40), false).unwrap();
         let stop = AtomicBool::new(true);
         assert!(gpu
             .search(&matcher, &AtomicU64::new(0), &stop)
@@ -669,62 +681,158 @@ pub(super) mod tests {
             .is_none());
     }
 
+    /// A GPU is self-tested for one key type and searches only for that one.
     #[test]
-    fn verify_rejects_tampered_results() {
-        let matcher = Matcher::new("A", true).unwrap();
-        let mut key = [0u8; 32];
-        OsRng.fill_bytes(&mut key);
-        let nonce = launch_nonce(0);
-        // Find a real match on the CPU, then corrupt the report.
-        let keystream = chacha_keystream(&key, &nonce, 0, 64);
-        let (index, public) = (0..128)
-            .map(|i| {
-                let seed: [u8; 32] = keystream[32 * i..32 * i + 32].try_into().unwrap();
-                (i, SigningKey::from_bytes(&seed).verifying_key().to_bytes())
-            })
-            .find(|(_, p)| matcher.matches(p))
-            .expect("a match among 128 keys");
-        let mut found = [0u32; RESULT_WORDS];
-        found[0] = 1;
-        found[1] = (index / 2) as u32;
-        found[2] = (index % 2) as u32;
-        for (word, chunk) in found[3..].iter_mut().zip(public.as_chunks::<4>().0) {
-            *word = u32::from_le_bytes(*chunk);
-        }
-
-        assert!(verify(&matcher, &key, &nonce, &found).is_ok());
-        let mut wrong_key = found;
-        wrong_key[3] ^= 1;
-        assert!(verify(&matcher, &key, &nonce, &wrong_key).is_err());
-        let mut wrong_half = found;
-        wrong_half[2] ^= 1;
-        assert!(verify(&matcher, &key, &nonce, &wrong_half).is_err());
-        let mut bad_half = found;
-        bad_half[2] = 2;
-        assert!(verify(&matcher, &key, &nonce, &bad_half).is_err());
-        let other = Matcher::new(&"z".repeat(30), false).unwrap();
-        assert!(verify(&other, &key, &nonce, &found).is_err());
+    fn search_refuses_the_other_key_type() {
+        let [newer, older] = KeyType::ALL;
+        let Some(gpu) = gpu(newer) else { return };
+        let matcher = Matcher::new(older, "A", false).unwrap();
+        let stop = AtomicBool::new(false);
+        let err = gpu
+            .search(&matcher, &AtomicU64::new(0), &stop)
+            .err()
+            .expect("an error");
+        assert!(
+            err.contains("was opened for mldsa87-p384 keys, not mldsa44-ed25519 keys"),
+            "{err}"
+        );
     }
 
-    /// Long run: about 33.5 million keys through the real search kernel, each
-    /// checked against ed25519-dalek. `cargo test --release -- --ignored`.
+    #[test]
+    fn block_counter_cannot_wrap() {
+        for threads in [1u64, 64, 1 << 17, 1 << 22, 3_000_017, u32::MAX as u64] {
+            let max = max_blocks_per_thread(threads) as u64;
+            assert!(max >= 1, "{threads}");
+            assert!(threads * max <= u32::MAX as u64, "{threads}");
+            assert!(threads * (max + 1) > u32::MAX as u64, "{threads}");
+        }
+    }
+
+    #[test]
+    fn parameters_carry_the_key_type() {
+        let (key, nonce) = (random_key(), launch_nonce(5));
+        for key_type in KeyType::ALL {
+            let matcher = Matcher::new(key_type, "ab", true).unwrap();
+            let words = param_words(&key, &nonce, &matcher, 77);
+            assert_eq!(words[..KEY_WORDS], key_words(&key, &nonce)[..]);
+            assert_eq!(words[11], 2);
+            assert_eq!(words[12], 77);
+            assert_eq!(words[DOMAIN_OFFSET], key_type.rho_domain());
+            let masks = matcher.masks();
+            assert_eq!(words[MASK_OFFSET] as u64, masks[0] & 0xffff_ffff);
+            assert_eq!(words[MASK_OFFSET + 3] as u64, masks[1] >> 32);
+            assert!(words[MASK_OFFSET + 4..].iter().all(|w| *w == 0));
+        }
+    }
+
+    /// The result words of the search kernel (block, which seed of the block,
+    /// rho), checked as a real search checks them, until a match from each
+    /// seed of a block has verified. The dump kernel used by the other tests
+    /// does not write these words.
+    #[test]
+    fn search_kernel_reports_matches_that_verify() {
+        for key_type in KeyType::ALL {
+            let Some(gpu) = gpu(key_type) else { return };
+            // A four-letter target matches about once in a launch of one
+            // ChaCha20 block per thread. A more common one matches many
+            // times, and then the first match claimed is nearly always the
+            // first seed of its block, because each thread tries that seed
+            // first.
+            let matcher = Matcher::new(key_type, "aB9z", false).unwrap();
+            let mut seen = [false; 2];
+            for launch in 0..2000 {
+                let key = random_key();
+                let nonce = launch_nonce(launch);
+                // A fresh session for each launch, as in a search: the found
+                // flag stays set after a match.
+                let mut session = gpu.session().unwrap();
+                let found = session
+                    .launch(&param_words(&key, &nonce, &matcher, 1))
+                    .unwrap();
+                if found[0] == 0 {
+                    continue;
+                }
+                verify(&matcher, &key, &nonce, &found).unwrap();
+                seen[found[2] as usize] = true;
+                if seen == [true, true] {
+                    break;
+                }
+            }
+            assert_eq!(
+                seen,
+                [true, true],
+                "2000 launches did not report a match from both seeds of a block"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_rejects_tampered_results() {
+        for key_type in KeyType::ALL {
+            let matcher = Matcher::new(key_type, "A", true).unwrap();
+            let key = random_key();
+            let nonce = launch_nonce(0);
+            // Find a real match on the CPU, then corrupt the report.
+            let keystream = chacha_keystream(&key, &nonce, 0, 64);
+            let (index, rho) = (0..128)
+                .map(|i| {
+                    let seed: [u8; 32] = keystream[32 * i..32 * i + 32].try_into().unwrap();
+                    (i, keys::rho_from_seed(key_type, &seed))
+                })
+                .find(|(_, rho)| matcher.matches_rho(rho))
+                .expect("a match among 128 seeds");
+            let mut found = [0u32; RESULT_WORDS];
+            found[0] = 1;
+            found[1] = (index / 2) as u32;
+            found[2] = (index % 2) as u32;
+            for (word, chunk) in found[3..].iter_mut().zip(rho.as_chunks::<4>().0) {
+                *word = u32::from_le_bytes(*chunk);
+            }
+
+            let key_pair = verify(&matcher, &key, &nonce, &found).unwrap();
+            assert_eq!(key_pair.rho(), &rho);
+            assert_eq!(key_pair.key_type(), key_type);
+            let mut wrong_rho = found;
+            wrong_rho[3] ^= 1;
+            assert!(verify(&matcher, &key, &nonce, &wrong_rho).is_err());
+            let mut wrong_half = found;
+            wrong_half[2] ^= 1;
+            assert!(verify(&matcher, &key, &nonce, &wrong_half).is_err());
+            let mut bad_half = found;
+            bad_half[2] = 2;
+            assert!(verify(&matcher, &key, &nonce, &bad_half).is_err());
+            let other = Matcher::new(key_type, &"z".repeat(30), false).unwrap();
+            assert!(verify(&other, &key, &nonce, &found).is_err());
+            // A report made for the other key type has the wrong rho.
+            let other_type = KeyType::ALL.into_iter().find(|t| *t != key_type).unwrap();
+            let other_type = Matcher::new(other_type, "A", true).unwrap();
+            assert!(verify(&other_type, &key, &nonce, &found).is_err());
+        }
+    }
+
+    /// Long run: about 67 million seeds through the real search kernel, each
+    /// checked against the CPU. `cargo test --release -- --ignored`.
     #[test]
     #[ignore]
-    fn soak_search_kernel_against_cpu() {
-        if gpu().is_none() {
+    fn soak_kernel_against_cpu() {
+        if gpu(KeyType::DEFAULT).is_none() {
             return;
         }
-        let groups = ((1 << 21) / KEYS_PER_GROUP) as u32;
         let mut total = 0;
         for round in 0..16 {
-            let (n, _) = check_search_kernel(
-                if round % 2 == 0 { "q" } else { "Q" },
-                round % 4 < 2,
-                groups,
-            );
-            total += n;
+            let key = random_key();
+            let key_type = KeyType::ALL[round % 2];
+            let matcher = Matcher::new(
+                key_type,
+                if round % 4 < 2 { "qr" } else { "Q" },
+                round % 8 < 4,
+            )
+            .unwrap();
+            total += check_kernel(&matcher, &key, groups_for(1 << 22, 32), 32)
+                .0
+                .len();
         }
-        eprintln!("checked {total} GPU-derived keys against ed25519-dalek");
-        assert!(total >= 16 << 21);
+        eprintln!("checked {total} GPU-derived public seeds against the CPU");
+        assert!(total >= 64_000_000);
     }
 }
